@@ -15,6 +15,11 @@
       "metadata_dir": "metadata/kirthi28-gi-saleor",
       "test_root": "tests/generated/kirthi28-gi-saleor",
       "archive_namespace": "kirthi28-gi-saleor"
+    },
+    "kirthi28-gi/openhands-mini-test": {
+      "metadata_dir": "metadata/openhands-mini-test",
+      "test_root": "tests/generated/openhands-mini-test",
+      "archive_namespace": "openhands-mini-test"
     }
   }
 }

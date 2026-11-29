@@ -24,6 +24,11 @@
       ],
       "service_profile": "postgres_valkey_local",
       "generated_test_conftest": ".github/config/saleor/generated_conftest.py"
+    },
+    "kirthi28-gi/openhands-mini-test": {
+      "targeted_test_paths": {},
+      "always_test_paths": [],
+      "service_profile": null
     }
   }
 }
