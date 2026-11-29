@@ -75,6 +75,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || inputs.head_sha }}
           repository: ${{ github.event.pull_request.head.repo.full_name || inputs.target_repository }}
+          token: ${{ secrets.MINI_REPO_READ_TOKEN }}
           fetch-depth: 0
           persist-credentials: false
           path: pr-source
