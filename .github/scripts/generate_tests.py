@@ -230,7 +230,7 @@ def block_embedded_dns(workspace) -> None:
         subprocess.run([
             "sudo", "nsenter", "-t", pid, "-n",
             "iptables", "-I", "OUTPUT", "1",
-            "-d", "127.0.0.11/32", "-p", protocol, "--dport", "53",
+            "-d", "127.0.0.11/32", "-p", protocol,
             "-j", "DROP",
         ], check=True, capture_output=True, text=True)
         subprocess.run([
@@ -240,15 +240,18 @@ def block_embedded_dns(workspace) -> None:
             "-j", "DROP",
         ], check=True, capture_output=True, text=True)
 
+    failures = []
     for name, command in (
         ("UDP", DNS_UDP_PROBE_COMMAND),
         ("TCP", DNS_TCP_PROBE_COMMAND),
     ):
         probe = workspace.execute_command(command)
         if probe.exit_code != 0:
-            raise RuntimeError(
+            failures.append(
                 f"Embedded {name} DNS is still reachable inside the sandbox"
             )
+    if failures:
+        raise RuntimeError("; ".join(failures))
 
 
 def _main():
