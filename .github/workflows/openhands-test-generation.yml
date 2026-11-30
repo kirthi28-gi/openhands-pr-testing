@@ -221,6 +221,9 @@ jobs:
 
       - name: Verify sandbox network isolation
         env:
+          OH_SANDBOX_NETWORK: oh-pr-sandbox
+          OH_SANDBOX_GATEWAY: 172.28.0.1
+          PACKAGE_PROXY_PORT: '3128'
           CONTROL_PORT: '39991'
           HOST_PROBE_PORT: '39996'
         run: |
