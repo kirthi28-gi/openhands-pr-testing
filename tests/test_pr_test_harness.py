@@ -15,7 +15,9 @@ from pr_test_harness import (
     generated_tests_manifest_from_archive,
     repository_test_manifest_from_archive,
     run_repair_loop,
+    sandbox_test_command,
     validate_repair_diagnosis,
+    verify_test_environment,
 )
 
 
@@ -657,6 +659,69 @@ def test_sandbox_test_command_starts_with_clean_environment():
     assert "env -i" in command
     assert command.startswith("cd /workspace && env -i")
     assert "pytest -q" in command
+
+
+def test_sandbox_test_command_prepends_venv_bin_to_forwarded_path():
+    command = sandbox_test_command("pytest -q")
+
+    assert 'PATH="/workspace/.venv/bin:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"' in command
+    assert command.startswith("cd /workspace && env -i")
+    assert "pytest -q" in command
+
+
+def test_verification_and_execution_use_the_same_venv_prefixed_environment(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_dummy.py").write_text(
+        "def test_dummy(): pass\n", encoding="utf-8"
+    )
+    executed = []
+
+    class PytestOnlyInVenvWorkspace:
+        def execute_command(self, command, timeout=None):
+            executed.append(command)
+            if 'PATH="/workspace/.venv/bin:' not in command:
+                return SimpleNamespace(
+                    exit_code=127,
+                    stdout="pytest: command not found",
+                    stderr="",
+                )
+            return SimpleNamespace(
+                exit_code=0, stdout="1 test collected", stderr=""
+            )
+
+    verification = verify_test_environment(
+        PytestOnlyInVenvWorkspace(), tmp_path, "pytest -q"
+    )
+
+    assert verification["ready"] is True
+    check_names = {check["name"] for check in verification["checks"]}
+    assert {"python_test_runner", "python_test_collection"} <= check_names
+    assert executed
+
+    path_assignment = re.search(r'PATH="[^"]+"', sandbox_test_command("pytest -q"))
+    assert path_assignment is not None
+    assert all(path_assignment.group(0) in command for command in executed)
+
+
+def test_run_repair_loop_uses_corrected_environment():
+    executed = []
+
+    class Workspace:
+        def execute_command(self, command, timeout=None):
+            executed.append(command)
+            return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    expected = sandbox_test_command("pytest -q")
+    run_repair_loop(
+        Workspace(),
+        None,
+        expected,
+        0,
+        generated_tests_guard=lambda: {"unchanged": True},
+    )
+
+    assert executed == [expected]
+    assert 'PATH="/workspace/.venv/bin:' in executed[0]
 
 
 def test_sandbox_test_command_does_not_forward_api_credentials():

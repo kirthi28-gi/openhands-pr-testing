@@ -985,9 +985,17 @@ def sandbox_test_command(command: str) -> str:
 
     for name in sorted(SANDBOX_ENV_ALLOWLIST):
         default = defaults.get(name, "")
-        environment_args.append(
-            f'{name}="${{{name}:-{default}}}"'
-        )
+        if name == "PATH":
+            # Dependencies are installed in /workspace/.venv, so the sanitized
+            # environment must be able to resolve pytest and python from there
+            # while retaining the existing safe PATH as a fallback.
+            environment_args.append(
+                f'PATH="/workspace/.venv/bin:${{PATH:-{default}}}"'
+            )
+        else:
+            environment_args.append(
+                f'{name}="${{{name}:-{default}}}"'
+            )
 
     return "cd /workspace && " + " ".join(environment_args) + " " + shlex.join(argv)
 
