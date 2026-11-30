@@ -318,6 +318,45 @@ def test_block_embedded_dns_installs_netns_rules_and_verifies(monkeypatch):
     assert "socket.create_connection" in gt.DNS_TCP_PROBE_COMMAND
 
 
+def test_block_embedded_dns_inserts_drop_rules_at_chain_head(monkeypatch):
+    calls = []
+    commands = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        if args[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(args, 0, stdout="4242\n")
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(gt.subprocess, "run", fake_run)
+    workspace = SimpleNamespace(
+        _container_id="container-abc",
+        execute_command=lambda command: commands.append(command) or SimpleNamespace(
+            exit_code=0, stdout="", stderr=""
+        ),
+    )
+
+    gt.block_embedded_dns(workspace)
+
+    prefix = ["sudo", "nsenter", "-t", "4242", "-n"]
+    for protocol in ("udp", "tcp"):
+        assert prefix + [
+            "iptables", "-I", "OUTPUT", "1",
+            "-d", "127.0.0.11/32", "-p", protocol,
+            "-j", "DROP",
+        ] in calls
+        assert prefix + [
+            "ip6tables", "-I", "OUTPUT", "1",
+            "-d", "::1/128", "-p", protocol, "--dport", "53",
+            "-j", "DROP",
+        ] in calls
+
+    assert not any("-A" in call for call in calls)
+    assert all("--dport" not in call for call in calls if "127.0.0.11/32" in call)
+    assert all("--dport" in call for call in calls if "::1/128" in call)
+    assert commands == [gt.DNS_UDP_PROBE_COMMAND, gt.DNS_TCP_PROBE_COMMAND]
+
+
 def test_block_embedded_dns_fails_closed_when_probe_still_answers(monkeypatch):
     monkeypatch.setattr(
         gt.subprocess,
@@ -326,15 +365,48 @@ def test_block_embedded_dns_fails_closed_when_probe_still_answers(monkeypatch):
             args, 0, stdout="4242\n"
         ),
     )
-    workspace = SimpleNamespace(
-        _container_id="container-abc",
-        execute_command=lambda command: SimpleNamespace(exit_code=1, stdout="", stderr=""),
-    )
+    commands = []
 
-    import pytest
+    def execute(command):
+        commands.append(command)
+        return SimpleNamespace(exit_code=1, stdout="", stderr="")
 
-    with pytest.raises(RuntimeError, match="still reachable"):
+    workspace = SimpleNamespace(_container_id="container-abc", execute_command=execute)
+
+    with pytest.raises(RuntimeError) as exc_info:
         gt.block_embedded_dns(workspace)
+
+    assert commands == [gt.DNS_UDP_PROBE_COMMAND, gt.DNS_TCP_PROBE_COMMAND]
+    message = str(exc_info.value)
+    assert "Embedded UDP DNS is still reachable inside the sandbox" in message
+    assert "Embedded TCP DNS is still reachable inside the sandbox" in message
+
+
+def test_block_embedded_dns_runs_tcp_probe_after_udp_failure(monkeypatch):
+    monkeypatch.setattr(
+        gt.subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 0, stdout="4242\n"
+        ),
+    )
+    commands = []
+    results = {
+        gt.DNS_UDP_PROBE_COMMAND: SimpleNamespace(exit_code=1, stdout="", stderr=""),
+        gt.DNS_TCP_PROBE_COMMAND: SimpleNamespace(exit_code=0, stdout="", stderr=""),
+    }
+
+    def execute(command):
+        commands.append(command)
+        return results[command]
+
+    workspace = SimpleNamespace(_container_id="container-abc", execute_command=execute)
+
+    with pytest.raises(RuntimeError, match="Embedded UDP DNS") as exc_info:
+        gt.block_embedded_dns(workspace)
+
+    assert commands == [gt.DNS_UDP_PROBE_COMMAND, gt.DNS_TCP_PROBE_COMMAND]
+    assert "Embedded TCP DNS" not in str(exc_info.value)
 
 
 def test_resolve_container_id_supports_known_attributes():
