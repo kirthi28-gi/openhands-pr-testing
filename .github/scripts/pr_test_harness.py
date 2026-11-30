@@ -40,10 +40,15 @@ SUPPORTED_PACKAGE_MANAGERS = {"pip", "poetry", "uv", "pipenv"}
 UNSUPPORTED_PACKAGE_MANAGERS = {"conda", "pdm", "pixi", "flit", "hatch"}
 
 SANDBOX_ENV_ALLOWLIST = {
-    "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "PWD",
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "SHELL", "PWD",
     "PYTHONPATH", "VIRTUAL_ENV", "CI", "DEBIAN_FRONTEND",
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE",
+    "SSL_CERT_FILE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
 }
+# The unprivileged OS user for untrusted PR code. The stock agent-server
+# image includes this user; hardening removes its sudo access. The SDK
+# TerminalTool supports username='openhands' for tmux/subprocess isolation.
+UNTRUSTED_RUNNER_USER = "openhands"
 
 _SHELL_OPERATOR_CHARS = ";&|<>\n\r\x00"
 _SHELL_EXPANSION_CHARS = "*?[]{}~"
@@ -972,24 +977,35 @@ def _redact_sensitive_values(text: str) -> str:
 
 
 def sandbox_test_command(command: str) -> str:
-    """Run tests with only explicitly approved, non-secret environment variables."""
+    """Run untrusted PR tests as the unprivileged runner with a clean env.
+
+    Every untrusted command path must execute as UNTRUSTED_RUNNER_USER. Trusted
+    host-authored operations use workspace.execute_command directly.
+    """
     argv = shlex.split(command)
 
     defaults = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "HOME": "/tmp",
+        "HOME": "/home/openhands",
+        "USER": UNTRUSTED_RUNNER_USER,
+        "LOGNAME": UNTRUSTED_RUNNER_USER,
         "LANG": "C.UTF-8",
-        "SHELL": "/bin/sh",
+        "LC_ALL": "C.UTF-8",
+        "TERM": "xterm-256color",
+        "SHELL": "/bin/bash",
+        "PWD": "/workspace",
     }
     environment_args = ["env", "-i"]
 
     for name in sorted(SANDBOX_ENV_ALLOWLIST):
         default = defaults.get(name, "")
-        environment_args.append(
-            f'{name}="${{{name}:-{default}}}"'
-        )
+        environment_args.append(f'{name}="${{{name}:-{default}}}"')
 
-    return "cd /workspace && " + " ".join(environment_args) + " " + shlex.join(argv)
+    inner = " ".join(environment_args) + " " + shlex.join(argv)
+    return (
+        "cd /workspace && runuser -u " + UNTRUSTED_RUNNER_USER
+        + " -- bash -lc " + shlex.quote(inner)
+    )
 
 
 def generated_tests_manifest_from_archive(archive_path: Path) -> dict:

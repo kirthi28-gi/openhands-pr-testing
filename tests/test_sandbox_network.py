@@ -71,6 +71,81 @@ def test_configure_firewall_installs_fail_closed_rules_and_hooks(monkeypatch):
     assert any("INPUT" in rule for rule in flat)
 
 
+def test_gateway_networking_constants_are_exact():
+    assert sn.LLM_GATEWAY_IP == "172.28.0.1"
+    assert sn.LLM_GATEWAY_PORT == 4318
+    assert sn.LLM_GATEWAY_IP == sn.GATEWAY
+    assert sn.gateway_firewall_rule() == (
+        "-s", sn.SUBNET,
+        "-d", "172.28.0.1",
+        "-p", "tcp",
+        "--dport", "4318",
+        "-j", "ACCEPT",
+    )
+
+
+def test_configure_firewall_gateway_rule_is_narrow_and_ordered(monkeypatch):
+    calls = _record(monkeypatch, sn, "_iptables")
+    monkeypatch.setattr(sn, "_chain_exists", lambda: False)
+
+    sn.configure_firewall()
+
+    flat = [list(args) for args, _ in calls]
+    gateway_rule = ["-A", sn.CHAIN, *sn.gateway_firewall_rule()]
+    assert gateway_rule in flat
+
+    gateway_index = flat.index(gateway_rule)
+    gateway_drop = ["-A", sn.CHAIN, "-d", sn.GATEWAY, "-j", "DROP"]
+    global_drop = ["-A", sn.CHAIN, "-j", "DROP"]
+    assert gateway_drop in flat and global_drop in flat
+    assert gateway_index < flat.index(gateway_drop)
+    assert gateway_index < flat.index(global_drop)
+
+    metadata_index = next(
+        index for index, rule in enumerate(flat)
+        if sn.METADATA in rule and "DROP" in rule
+    )
+    assert metadata_index < gateway_index
+
+    for rule in flat:
+        if "ACCEPT" in rule:
+            joined = " ".join(rule)
+            assert "ESTABLISHED,RELATED" in joined or (
+                "-d" in rule and "--dport" in rule
+            )
+
+    rule_text = " ".join(gateway_rule)
+    for forbidden in ("0.0.0.0/0", "::/0", "169.254.169.254", "53"):
+        assert forbidden not in rule_text
+
+
+def test_configure_firewall_is_idempotent(monkeypatch):
+    calls = _record(monkeypatch, sn, "_iptables")
+    monkeypatch.setattr(sn, "_chain_exists", lambda: True)
+
+    sn.configure_firewall()
+    sn.configure_firewall()
+
+    assert not [args for args, _ in calls if args[0] == "-I"]
+    accepts = [
+        args for args, _ in calls
+        if args[:2] == ("-A", sn.CHAIN) and args[-2:] == ("-j", "ACCEPT")
+    ]
+    # The chain is flushed and rebuilt on each call; idempotency means the
+    # DOCKER-USER/INPUT jumps are not duplicated.
+    assert len(accepts) == 6
+
+
+def test_gateway_target_mismatch_fails_closed(monkeypatch, tmp_path):
+    _record(monkeypatch, sn, "_iptables")
+    monkeypatch.setattr(sn, "_chain_exists", lambda: True)
+    monkeypatch.setattr(sn, "LLM_GATEWAY_IP", "10.0.0.5")
+    with pytest.raises(RuntimeError, match="must match"):
+        sn.configure_firewall()
+    with pytest.raises(RuntimeError, match="must match"):
+        sn.write_github_env(str(tmp_path / "github_env"))
+
+
 def test_write_github_env_sets_network_and_proxy(tmp_path):
     env_file = tmp_path / "github_env"
 
@@ -86,6 +161,15 @@ def test_write_github_env_sets_network_and_proxy(tmp_path):
     assert f"HTTP_PROXY=http://{sn.GATEWAY}:{sn.PROXY_PORT}" not in lines
     assert f"HTTPS_PROXY=http://{sn.GATEWAY}:{sn.PROXY_PORT}" not in lines
     assert "169.254.169.254" in content
+    no_proxy_lines = [
+        line for line in lines if line.startswith("SANDBOX_NO_PROXY=")
+    ]
+    assert no_proxy_lines == [
+        f"SANDBOX_NO_PROXY=127.0.0.1,localhost,169.254.169.254,{sn.LLM_GATEWAY_IP}"
+    ]
+    assert "*" not in no_proxy_lines[0]
+    assert sn.SUBNET not in no_proxy_lines[0]
+    assert "api.openai.com" not in content
 
 
 def test_cleanup_removes_only_guard_rules(monkeypatch):
@@ -130,6 +214,10 @@ def test_cleanup_removes_only_guard_rules(monkeypatch):
     assert any(args[0] == "-D" and "DOCKER-USER" in args for args in iptables_calls)
     assert any(args[0] == "-D" and "INPUT" in args for args in iptables_calls)
     assert any(args[0] == "-X" for args in iptables_calls)
+    assert any(
+        args == ("-D", sn.CHAIN, *sn.gateway_firewall_rule())
+        for args in iptables_calls
+    )
     assert any("network" in args[0] and "rm" in args[0] for args in docker_calls)
 
 
@@ -160,6 +248,14 @@ def test_generator_requires_explicit_sandbox_network():
     assert "OH_SANDBOX_NETWORK is required" in source
     assert 'network=sandbox_network' in source
     assert 'network="bridge"' not in source
+
+
+def test_package_proxy_configuration_is_unchanged():
+    assert sn.PROXY_PORT == 3128
+    assert sn.GATEWAY == "172.28.0.1"
+    assert "openai" not in proxy.DEFAULT_ALLOWLIST
+    proxy_source = Path(proxy.__file__).read_text(encoding="utf-8")
+    assert "api.openai.com" not in proxy_source
 
 
 def test_allowed_host_is_exact_or_subdomain_only():

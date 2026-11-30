@@ -18,6 +18,16 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from sandbox_network import LLM_GATEWAY_IP, LLM_GATEWAY_PORT
+from sandbox_command_isolation import (
+    RUNNER_USER,
+    TRUSTED_CONVERSATIONS_PATH,
+    ensure_workspace_writable,
+    harden_container,
+    resolve_container_id,
+    verify_isolation,
+)
+
 from pr_test_harness import (
     ensure_failure_artifacts,
     capture_generated_tests_snapshot,
@@ -39,18 +49,59 @@ from pr_test_harness import (
 from pydantic import SecretStr
 
 from openhands.sdk import LLM, Conversation
+from openhands.sdk.tool import Tool
 from openhands.tools.preset.default import get_default_agent
 from openhands.workspace import DockerWorkspace
+import openhands.workspace.docker.workspace as _docker_workspace_mod
 
-# The untrusted sandbox needs only the agent-server session keys. No LLM,
-# GitHub, or regression-corpus credentials are ever forwarded into it.
+
+def _patch_docker_workspace_run_as_root() -> None:
+    """Run the agent-server container as root for OS-level isolation.
+
+    The TerminalTool runs untrusted commands as RUNNER_USER via `su`; the
+    trusted agent server process remains root and owns sensitive config.
+    """
+    if getattr(_docker_workspace_mod, "_oh_runs_as_root", False):
+        return
+    original = _docker_workspace_mod.execute_command
+
+    def _wrapped(cmd, *args, **kwargs):
+        if (
+            isinstance(cmd, list)
+            and len(cmd) >= 2
+            and cmd[0] == "docker"
+            and cmd[1] == "run"
+            and "--user" not in cmd
+        ):
+            # Insert --user root before the image argument. The image is the
+            # last positional before trailing server args; simpler to insert
+            # right after "run" flags start - we add after "-d".
+            try:
+                idx = cmd.index("-d")
+                cmd = [*cmd[: idx + 1], "--user", "root", *cmd[idx + 1 :]]
+            except ValueError:
+                cmd = [cmd[0], cmd[1], "--user", "root", *cmd[2:]]
+        return original(cmd, *args, **kwargs)
+
+    _docker_workspace_mod.execute_command = _wrapped
+    _docker_workspace_mod._oh_runs_as_root = True
+
+# The untrusted sandbox needs only the agent-server session keys, the package
+# proxy settings and the trusted gateway CA path. No real LLM, GitHub, or
+# regression-corpus credentials are ever forwarded into it.
 UNTRUSTED_FORWARD_ENV = [
     "SESSION_API_KEY",
     "OH_SESSION_API_KEYS_0",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",
+    "SSL_CERT_FILE",
 ]
+# The real upstream key stays in the trusted gateway. The sandbox LLM gets a
+# dummy key plus a short-lived token carried in extra_headers.
+DUMMY_LLM_KEY = "not-a-secret"
+GATEWAY_CA_CONTAINER_PATH = "/workspace/oh-llm-gateway-ca.pem"
+GATEWAY_AUTH_HEADER = "X-Gateway-Auth"
 SANDBOX_PROXY_SOURCE_ENV = {
     "HTTP_PROXY": "SANDBOX_HTTP_PROXY",
     "HTTPS_PROXY": "SANDBOX_HTTPS_PROXY",
@@ -82,6 +133,47 @@ def restore_sandbox_proxy_env(originals: dict[str, str | None]) -> None:
             os.environ.pop(name, None)
         else:
             os.environ[name] = value
+
+
+def expose_sandbox_ca_env(container_path: str) -> str | None:
+    """Point the forwarded SSL_CERT_FILE at the CA inside the container."""
+    original = os.environ.get("SSL_CERT_FILE")
+    os.environ["SSL_CERT_FILE"] = container_path
+    return original
+
+
+def restore_sandbox_ca_env(original: str | None) -> None:
+    if original is None:
+        os.environ.pop("SSL_CERT_FILE", None)
+    else:
+        os.environ["SSL_CERT_FILE"] = original
+
+
+def build_gateway_llm() -> LLM:
+    """Build the sandbox LLM with only dummy credentials and a run token."""
+    gateway_url = os.getenv("OH_LLM_GATEWAY_URL", "")
+    gateway_token = os.getenv("OH_LLM_GATEWAY_TOKEN", "")
+    gateway_ca_file = os.getenv("OH_LLM_GATEWAY_CA_FILE", "")
+    expected_url = f"https://{LLM_GATEWAY_IP}:{LLM_GATEWAY_PORT}/v1"
+    if (
+        gateway_url != expected_url
+        or not gateway_token
+        or not gateway_ca_file
+        or not os.path.isfile(gateway_ca_file)
+    ):
+        raise RuntimeError("Trusted LLM gateway configuration is unavailable")
+
+    return LLM(
+        usage_id="pr-test-generation",
+        model=os.getenv("LLM_MODEL", "gpt-5.4-mini"),
+        api_key=SecretStr(DUMMY_LLM_KEY),
+        base_url=gateway_url,
+        extra_headers={GATEWAY_AUTH_HEADER: gateway_token},
+        api_mode="chat",
+        max_output_tokens=3000,
+        reasoning_effort="none",
+        num_retries=0,
+    )
 
 
 def run_checked(workspace, command, timeout=600):
@@ -336,17 +428,22 @@ def _main():
         print("Skipping test generation. No application changes detected.")
         return
 
-    # Only access the API key when an LLM call is actually needed.
-    api_key = os.getenv("LLM_API_KEY")
-    if not api_key:
+    # The real API key is never read here: it stays in the trusted gateway
+    # process on the runner. Only dummy credentials and a run token cross into
+    # the sandbox as part of the serialized agent configuration.
+    try:
+        llm = build_gateway_llm()
+    except Exception:
         (output_dir / "openhands-report.json").write_text(json.dumps({
             "pr_number": pr_number,
             "result": "not run",
-            "root_causes": ["LLM credentials are unavailable to the workflow."],
+            "root_causes": ["Trusted LLM gateway configuration is unavailable."],
             "modified_files": [],
             "proposed_patches": [],
             "verified_test_results": [],
-            "limitations": ["LLM_API_KEY is unavailable; Docker agent was not started."],
+            "limitations": [
+                "Trusted LLM gateway was not configured; Docker agent was not started."
+            ],
         }, indent=2), encoding="utf-8")
         summary_path = os.getenv("GITHUB_STEP_SUMMARY")
         if summary_path:
@@ -354,22 +451,9 @@ def _main():
                 summary.write(
                     f"## OpenHands PR Test Report\n\n"
                     f"- PR: #{pr_number}\n"
-                    f"- Result: Not run; LLM_API_KEY is unavailable.\n"
+                    f"- Result: Not run; trusted LLM gateway is unavailable.\n"
                 )
-        raise RuntimeError("LLM_API_KEY is unavailable; see the report artifact.")
-
-    llm = LLM(
-        usage_id="pr-test-generation",
-        model=os.getenv("LLM_MODEL", "gpt-5.4-mini"),
-        api_key=SecretStr(api_key),
-        base_url=os.getenv(
-            "LLM_BASE_URL",
-            "https://api.openai.com/v1",
-        ),
-        max_output_tokens=3000,
-        reasoning_effort="none",
-        num_retries=0,
-    )
+        raise
 
     machine = platform.machine().lower()
     docker_platform = (
@@ -404,19 +488,63 @@ def _main():
         # DockerWorkspace copies forward_env from the host process environment
         # at construction time. Expose proxy variables only for that moment so
         # the host-side LLM client never uses the package proxy.
+        conv_host_dir = Path(temp_dir) / "trusted-conversations"
+        conv_host_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(conv_host_dir, 0o700)
+
+        original_conv_path = os.environ.get("OH_CONVERSATIONS_PATH")
+        os.environ["OH_CONVERSATIONS_PATH"] = TRUSTED_CONVERSATIONS_PATH
         expose_sandbox_proxy_env(sandbox_proxy_env)
+        original_ca_env = expose_sandbox_ca_env(GATEWAY_CA_CONTAINER_PATH)
+        _patch_docker_workspace_run_as_root()
         try:
             workspace_manager = DockerWorkspace(
                 server_image=server_image,
                 platform=docker_platform,
                 network=sandbox_network,
-                forward_env=UNTRUSTED_FORWARD_ENV,
+                forward_env=[*UNTRUSTED_FORWARD_ENV, "OH_CONVERSATIONS_PATH"],
+                volumes=[f"{conv_host_dir}:{TRUSTED_CONVERSATIONS_PATH}:rw"],
             )
         finally:
             restore_sandbox_proxy_env(original_proxy_env)
+            restore_sandbox_ca_env(original_ca_env)
+            if original_conv_path is None:
+                os.environ.pop("OH_CONVERSATIONS_PATH", None)
+            else:
+                os.environ["OH_CONVERSATIONS_PATH"] = original_conv_path
 
         with workspace_manager as workspace:
             block_embedded_dns(workspace)
+
+            container_id = resolve_container_id(workspace)
+            hardening_info = harden_container(container_id)
+            agent_uid = hardening_info.get("AGENT_UID")
+            runner_uid = hardening_info.get("RUNNER_UID")
+            if not agent_uid or not runner_uid or agent_uid == runner_uid:
+                raise RuntimeError(
+                    f"Runner/agent UID separation not established: {hardening_info}"
+                )
+
+            # Upload only the public CA certificate. The gateway private key
+            # and the real upstream key never leave the trusted runner.
+            ca_upload = workspace.file_upload(
+                source_path=os.environ["OH_LLM_GATEWAY_CA_FILE"],
+                destination_path=GATEWAY_CA_CONTAINER_PATH,
+            )
+            if not ca_upload.success:
+                raise RuntimeError(f"Could not upload gateway CA: {ca_upload.error}")
+            ca_permissions = workspace.execute_command(
+                f"chmod 0644 {GATEWAY_CA_CONTAINER_PATH}"
+            )
+            if ca_permissions.exit_code != 0:
+                raise RuntimeError("Could not protect the gateway CA in the sandbox")
+
+            isolation = verify_isolation(workspace)
+            if not isolation.get("ready"):
+                raise RuntimeError(
+                    "Untrusted command isolation verification failed: "
+                    + ", ".join(isolation.get("failures", []))
+                )
 
             # Transfer PR source code into the isolated workspace.
             upload = workspace.file_upload(
@@ -450,11 +578,22 @@ def _main():
             # repository-aware dependency preparation phase.
             # Do not install repository-specific packages here.
 
-            # Configure the OpenHands agent.
+            # Configure the OpenHands agent. Terminal commands must run as the
+            # unprivileged runner; the agent server itself runs as root and
+            # owns the trusted conversation/config state.
             agent = get_default_agent(
                 llm=llm,
                 cli_mode=True,
             )
+            tools = []
+            for tool in agent.tools:
+                if tool.name == "terminal":
+                    params = dict(tool.params)
+                    params["username"] = RUNNER_USER
+                    tools.append(Tool(name=tool.name, params=params))
+                else:
+                    tools.append(tool)
+            agent = agent.model_copy(update={"tools": tools})
 
             conversation = Conversation(
                 agent=agent,

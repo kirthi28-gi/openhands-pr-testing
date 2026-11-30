@@ -655,7 +655,10 @@ def test_sandbox_test_command_starts_with_clean_environment():
     command = sandbox_test_command("pytest -q")
 
     assert "env -i" in command
-    assert command.startswith("cd /workspace && env -i")
+    # Phase 4: commands run as the unprivileged runner via runuser wrapper.
+    assert "runuser -u openhands" in command
+    # env -i is passed inside the bash -lc quoting, not at the top level.
+    assert "env -i" in command
     assert "pytest -q" in command
 
 

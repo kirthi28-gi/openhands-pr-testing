@@ -230,7 +230,9 @@ def test_orchestration_controller_retries_staged_import_only_in_fresh_docker(tmp
     env = {
         "AUTOMATION_DIR": str(automation),
         "GITHUB_WORKSPACE": str(tmp_path),
-        "LLM_API_KEY": "host-only-llm-key",
+        "OH_LLM_GATEWAY_URL": "https://172.28.0.1:4318/v1",
+        "OH_LLM_GATEWAY_TOKEN": "dummy-gateway-token",
+        "OH_LLM_GATEWAY_CA_FILE": "/etc/ssl/certs/ca-certificates.crt",
         "GITHUB_TOKEN": "github-token-must-not-forward",
         "GH_TOKEN": "gh-token-must-not-forward",
         "ACTIONS_RUNTIME_TOKEN": "runtime-token-must-not-forward",
@@ -240,7 +242,8 @@ def test_orchestration_controller_retries_staged_import_only_in_fresh_docker(tmp
 
     def run(script, _env, timeout):
         assert timeout == 30 * 60
-        assert _env["LLM_API_KEY"] == "host-only-llm-key"
+        assert _env["OH_LLM_GATEWAY_URL"] == "https://172.28.0.1:4318/v1"
+        assert _env["OH_LLM_GATEWAY_TOKEN"] == "dummy-gateway-token"
         assert "GITHUB_TOKEN" not in _env
         assert "GH_TOKEN" not in _env
         assert "ACTIONS_RUNTIME_TOKEN" not in _env
@@ -272,10 +275,11 @@ def test_orchestration_controller_retries_staged_import_only_in_fresh_docker(tmp
     assert '"result": "retry_failed"' in report
     assert '"pipeline_resumed": true' in report
     assert len(workspaces) == 1 and workspaces[0].cleaned
-    assert workspaces[0].kwargs["network"] == "bridge"
+    assert workspaces[0].kwargs["network"] == "oh-pr-sandbox"
     assert workspaces[0].kwargs["volumes"] == []
     assert "LLM_API_KEY" not in workspaces[0].kwargs["forward_env"]
     assert "GITHUB_TOKEN" not in workspaces[0].kwargs["forward_env"]
+    assert "SSL_CERT_FILE" in workspaces[0].kwargs["forward_env"]
     assert "privileged" not in workspaces[0].kwargs
     assert workspaces[0].archive_members == [
         "scripts/generate_tests.py", "scripts/pr_test_harness.py"
@@ -523,7 +527,10 @@ def test_controller_retries_recovered_generator_once(tmp_path, monkeypatch):
     env = {
         "AUTOMATION_DIR": str(automation),
         "GITHUB_WORKSPACE": str(tmp_path),
-        "LLM_API_KEY": "test-key",
+        "OH_LLM_GATEWAY_URL": "https://172.28.0.1:4318/v1",
+        "OH_LLM_GATEWAY_TOKEN": "dummy-gateway-token",
+        "OH_LLM_GATEWAY_CA_FILE": "/etc/ssl/certs/ca-certificates.crt",
+        "GITHUB_TOKEN": "github-token-must-not-forward",
     }
 
     runs = []

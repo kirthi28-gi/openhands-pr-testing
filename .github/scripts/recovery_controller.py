@@ -106,7 +106,12 @@ def _normal_result_exists(automation_dir: Path) -> bool:
 
 def _trusted_runner_environment(env: dict[str, str]) -> dict[str, str]:
     """Keep host credentials out of the generator except required SDK keys."""
-    sdk_keys = {"LLM_API_KEY", "SESSION_API_KEY", "OH_SESSION_API_KEYS_0"}
+    sdk_keys = {
+        "LLM_API_KEY",
+        "SESSION_API_KEY",
+        "OH_SESSION_API_KEYS_0",
+        "OH_LLM_GATEWAY_TOKEN",
+    }
     return {
         name: value for name, value in env.items()
         if name in sdk_keys or not re.search(
@@ -224,16 +229,27 @@ def _recover_staged_script(
     staged_script: Path,
     env: dict[str, str] | None = None,
 ) -> None:
-    """Ask a separate sandbox session to repair only a staged runner copy."""
+    """Ask a separate sandbox session to repair only a staged runner copy.
+
+    The real OpenAI API key never enters the sandbox.  Recovery uses a trusted
+    host-side HTTPS LLM gateway (172.28.0.1:4318) that holds the real key; the
+    sandbox LLM gets only a dummy API key plus a per-run token in extra_headers.
+    """
     from pydantic import SecretStr
-    from openhands.sdk import Conversation, LLM
+    from openhands.sdk import LLM
     from openhands.tools.preset.default import get_default_agent
     from openhands.workspace import DockerWorkspace
 
     env = dict(os.environ if env is None else env)
-    api_key = env.get("LLM_API_KEY")
-    if not api_key:
-        raise RuntimeError("LLM_API_KEY unavailable; independent recovery session not started")
+
+    # Gateway configuration - real API key stays on the trusted runner.
+    gateway_url = env.get("OH_LLM_GATEWAY_URL", "")
+    gateway_token = env.get("OH_LLM_GATEWAY_TOKEN", "")
+    gateway_ca_file = env.get("OH_LLM_GATEWAY_CA_FILE", "")
+
+    expected_url = "https://172.28.0.1:4318/v1"
+    if not gateway_url or not gateway_token or not gateway_ca_file or gateway_url != expected_url:
+        raise RuntimeError("Trusted LLM gateway configuration is unavailable for recovery")
 
     script_dir = trusted_root / ".github/scripts"
     with tempfile.TemporaryDirectory() as temporary:
@@ -245,19 +261,24 @@ def _recover_staged_script(
         llm = LLM(
             usage_id="orchestration-recovery",
             model=env.get("LLM_MODEL", "gpt-5.4-mini"),
-            api_key=SecretStr(api_key),
-            base_url=env.get("LLM_BASE_URL", "https://api.openai.com/v1"),
+            api_key=SecretStr("not-a-secret"),  # dummy key only; real key stays on runner
+            base_url=gateway_url,
+            extra_headers={"X-Gateway-Auth": gateway_token},
             max_output_tokens=2000,
             reasoning_effort="none",
             num_retries=0,
+            api_mode="chat",
         )
+        # Use the sandbox network (oh-pr-sandbox) instead of an unrestricted bridge.
+        sandbox_network = env.get("OH_SANDBOX_NETWORK", "oh-pr-sandbox")
+
         workspace = DockerWorkspace(
             server_image=env.get(
                 "OPENHANDS_SERVER_IMAGE", "ghcr.io/openhands/agent-server:latest-python"
             ),
             platform="linux/amd64",
-            network="bridge",
-            forward_env=["SESSION_API_KEY", "OH_SESSION_API_KEYS_0"],
+            network=sandbox_network,
+            forward_env=["SESSION_API_KEY", "OH_SESSION_API_KEYS_0", "SSL_CERT_FILE"],
         )
         try:
             upload = workspace.file_upload(
@@ -327,9 +348,9 @@ def _retry_import_stage_in_sandbox(
                 "OPENHANDS_SERVER_IMAGE", "ghcr.io/openhands/agent-server:latest-python"
             ),
             platform="linux/amd64",
-            network="bridge",
+            network=env.get("OH_SANDBOX_NETWORK", "oh-pr-sandbox"),
             volumes=[],
-            forward_env=[],
+            forward_env=["SSL_CERT_FILE"],
         )
         try:
             uploaded = workspace.file_upload(
