@@ -332,6 +332,41 @@ def upload_pr_source_to_workspace(workspace, archive_path: Path, automation_dir:
         raise RuntimeError(
             f"Safe PR source extraction failed: {extraction.stderr}"
         )
+    # Diagnostic: verify exactly what entered the OpenHands workspace.
+    diagnostic_command = """
+echo "========== WORKSPACE SOURCE DIAGNOSTICS =========="
+echo "--- Current directory ---"
+pwd
+
+echo "--- Workspace top-level files ---"
+ls -lah /workspace
+
+echo "--- Calculator source ---"
+if [ -f /workspace/calculator.py ]; then
+    sha256sum /workspace/calculator.py
+else
+    echo "calculator.py NOT FOUND"
+fi
+
+echo "--- Harness script checks ---"
+for file in generate_tests.py pr_test_harness.py; do
+    if find /workspace -maxdepth 3 -type f -name "$file" -print -quit | grep -q .; then
+        echo "$file FOUND"
+        find /workspace -maxdepth 3 -type f -name "$file" -print
+    else
+        echo "$file NOT FOUND"
+    fi
+done
+
+echo "========== END WORKSPACE DIAGNOSTICS =========="
+"""
+
+    diagnostic = workspace.execute_command(diagnostic_command)
+    print("OPENHANDS WORKSPACE DIAGNOSTICS:")
+    print(diagnostic.stdout)
+    if diagnostic.exit_code != 0:
+        print("Diagnostic command stderr:", diagnostic.stderr)
+
 
 
 SERVICE_BOOTSTRAP_SCRIPT = "/workspace/bootstrap_services.py"
