@@ -104,6 +104,38 @@ def test_structured_application_diagnosis_requires_matching_evidence():
     assert bad["repair_allowed"] is False
 
 
+def test_snake_case_application_bug_category_is_normalized():
+    output = "FAILED tests/test_math.py::test_add\nE AssertionError: expected 3, got 2"
+    report = _agent_report(
+        1,
+        "application_bug",
+        ["FAILED tests/test_math.py::test_add", "expected 3, got 2"],
+    )
+
+    result = validate_repair_diagnosis(report, 1, output)
+
+    assert result["validated"] is True
+    assert result["reported_category"] == "application_bug"
+    assert result["category"] == "application bug"
+    assert result["repair_allowed"] is True
+
+
+def test_snake_case_incorrect_test_category_is_normalized():
+    output = "FAILED tests/generated/test_add.py::test_add\nE AssertionError: expected 3, got 2"
+    report = _agent_report(
+        1,
+        "incorrect_test",
+        ["FAILED tests/generated/test_add.py::test_add", "expected 3, got 2"],
+    )
+
+    result = validate_repair_diagnosis(report, 1, output)
+
+    assert result["validated"] is True
+    assert result["reported_category"] == "incorrect_test"
+    assert result["category"] == "incorrect test"
+    assert result["repair_allowed"] is False
+
+
 
 def test_valid_application_diagnosis_preserves_source_location():
     output = (

@@ -79,7 +79,14 @@ def test_upload_pr_source_only_sends_pr_archive_and_extractor(tmp_path):
         ("pr-repository.tar.gz", "/workspace/pr-repository.tar.gz"),
         ("safe_extract.py", "/workspace/safe_extract.py"),
     ]
-    assert workspace.commands == ["python /workspace/safe_extract.py"]
+    assert workspace.commands[0] == "python /workspace/safe_extract.py"
+    assert len(workspace.commands) == 2
+
+    diagnostic_command = workspace.commands[1]
+    assert "WORKSPACE SOURCE DIAGNOSTICS" in diagnostic_command
+    assert "/workspace/calculator.py" in diagnostic_command
+    assert "generate_tests.py" in diagnostic_command
+    assert "pr_test_harness.py" in diagnostic_command
     for source_name, destination in workspace.uploads:
         assert "regression" not in source_name.lower()
         assert "regression" not in destination.lower()

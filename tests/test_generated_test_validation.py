@@ -331,3 +331,6 @@ def test_generation_prompt_includes_both_new_rules():
 
     assert "{GENERATED_TEST_IMPORT_RULE}" in task_section
     assert "{REPORT_EVIDENCE_RULE}" in task_section
+    assert "isolate each rejection" in task_section
+    assert "destination directory that does not already exist" in task_section
+    assert "destination protection separately" in task_section

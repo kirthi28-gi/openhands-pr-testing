@@ -1449,6 +1449,12 @@ YOUR TASK
    interpreted relative to the destination (the workspace root): pass that
    root as the destination and do not add an extra tests/ component. Do not
    weaken or delete existing tests.
+   When testing archive-extraction security checks, isolate each rejection
+   condition in its own test fixture. For example, test symlink rejection with
+   a destination directory that does not already exist. Test pre-existing
+   destination protection separately using a separate archive or destination.
+   Do not combine a symlink entry and a pre-existing destination collision in
+   one test when expecting the symlink-specific error.
 10. Use descriptive test names.
 11. Prepare the detected complete-suite command and verify dependencies.
     Do not run the complete repository test suite during preparation; the

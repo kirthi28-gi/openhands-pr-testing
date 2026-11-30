@@ -2616,7 +2616,16 @@ def validate_repair_diagnosis(report_text: str, attempt: int, output: str) -> di
         if len(matching) != 1:
             raise ValueError("report must contain exactly one diagnosis for this attempt")
         item = matching[0]
-        category = item.get("category")
+        reported_category = item.get("category")
+        category_aliases = {
+            "incorrect_test": "incorrect test",
+            "application_bug": "application bug",
+        }
+        category = (
+            category_aliases.get(reported_category, reported_category)
+            if isinstance(reported_category, str)
+            else reported_category
+        )
         failing_test = item.get("failing_test")
         evidence = item.get("evidence")
         root_cause_evidence = item.get("root_cause_evidence")
@@ -2641,7 +2650,7 @@ def validate_repair_diagnosis(report_text: str, attempt: int, output: str) -> di
         if not isinstance(root_cause, str) or not root_cause.strip():
             raise ValueError("diagnosis has no root cause")
         result.update({
-            "reported_category": category,
+            "reported_category": reported_category,
             "category": category,
             "evidence": evidence,
             "failing_test": failing_test,
