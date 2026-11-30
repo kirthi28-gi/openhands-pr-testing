@@ -42,6 +42,47 @@ from openhands.sdk import LLM, Conversation
 from openhands.tools.preset.default import get_default_agent
 from openhands.workspace import DockerWorkspace
 
+# The untrusted sandbox needs only the agent-server session keys. No LLM,
+# GitHub, or regression-corpus credentials are ever forwarded into it.
+UNTRUSTED_FORWARD_ENV = [
+    "SESSION_API_KEY",
+    "OH_SESSION_API_KEYS_0",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+]
+SANDBOX_PROXY_SOURCE_ENV = {
+    "HTTP_PROXY": "SANDBOX_HTTP_PROXY",
+    "HTTPS_PROXY": "SANDBOX_HTTPS_PROXY",
+    "NO_PROXY": "SANDBOX_NO_PROXY",
+}
+
+
+def take_sandbox_proxy_env() -> tuple[dict[str, str], dict[str, str | None]]:
+    """Remove sandbox proxy variables and preserve any host originals."""
+    values = {}
+    originals = {}
+    for target, source in SANDBOX_PROXY_SOURCE_ENV.items():
+        original = os.environ.pop(target, None)
+        sandbox_value = os.environ.pop(source, None)
+        originals[target] = original
+        if sandbox_value is not None:
+            values[target] = sandbox_value
+    return values, originals
+
+
+def expose_sandbox_proxy_env(values: dict[str, str]) -> None:
+    for name, value in values.items():
+        os.environ[name] = value
+
+
+def restore_sandbox_proxy_env(originals: dict[str, str | None]) -> None:
+    for name, value in originals.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
 
 def run_checked(workspace, command, timeout=600):
     """Execute a command inside the Docker workspace."""
@@ -136,10 +177,85 @@ def has_relevant_changes(changed_files):
     return bool(relevant_files)
 
 
+DNS_QUERY_HEX = "1234010000010000000000000470797069036f72670000010001"
+DNS_UDP_PROBE_COMMAND = (
+    "python -c 'import socket,sys; "
+    "s=socket.socket(2,2); s.settimeout(1); "
+    f"s.sendto(bytes.fromhex(\"{DNS_QUERY_HEX}\"),(\"127.0.0.11\",53));\n"
+    "try:\n"
+    " s.recvfrom(512); sys.exit(1)\n"
+    "except (socket.timeout, OSError):\n"
+    " sys.exit(0)'"
+)
+DNS_TCP_PROBE_COMMAND = (
+    "python -c 'import socket,sys; "
+    f"q=bytes.fromhex(\"{DNS_QUERY_HEX}\");\n"
+    "try:\n"
+    " s=socket.create_connection((\"127.0.0.11\",53),timeout=1); "
+    "s.sendall(len(q).to_bytes(2,\"big\")+q); s.recv(512); sys.exit(1)\n"
+    "except (socket.timeout, OSError):\n"
+    " sys.exit(0)'"
+)
+
+
+def resolve_container_id(workspace) -> str:
+    """Resolve the sandbox container id from known workspace attributes."""
+    for attribute in ("_container_id", "container_id"):
+        value = getattr(workspace, attribute, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    raise RuntimeError(
+        "Sandbox container id is unavailable for DNS isolation "
+        "(_container_id/container_id not found)"
+    )
+
+
+def block_embedded_dns(workspace) -> None:
+    """Block Docker embedded DNS inside the sandbox network namespace.
+
+    The rules are installed from the trusted host with nsenter; the untrusted
+    container is not granted NET_ADMIN. A runtime probe verifies the block.
+    """
+    container_id = resolve_container_id(workspace)
+
+    inspected = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Pid}}", str(container_id)],
+        check=True, capture_output=True, text=True,
+    )
+    pid = inspected.stdout.strip()
+    if not pid.isdigit():
+        raise RuntimeError("Could not resolve sandbox container PID")
+
+    for protocol in ("udp", "tcp"):
+        subprocess.run([
+            "sudo", "nsenter", "-t", pid, "-n",
+            "iptables", "-A", "OUTPUT",
+            "-d", "127.0.0.11/32", "-p", protocol, "--dport", "53",
+            "-j", "DROP",
+        ], check=True, capture_output=True, text=True)
+        subprocess.run([
+            "sudo", "nsenter", "-t", pid, "-n",
+            "ip6tables", "-A", "OUTPUT",
+            "-d", "::1/128", "-p", protocol, "--dport", "53",
+            "-j", "DROP",
+        ], check=True, capture_output=True, text=True)
+
+    for name, command in (
+        ("UDP", DNS_UDP_PROBE_COMMAND),
+        ("TCP", DNS_TCP_PROBE_COMMAND),
+    ):
+        probe = workspace.execute_command(command)
+        if probe.exit_code != 0:
+            raise RuntimeError(
+                f"Embedded {name} DNS is still reachable inside the sandbox"
+            )
+
+
 def _main():
     automation_dir = Path(os.environ["AUTOMATION_DIR"]).resolve()
     repo_path = Path(os.environ["PR_SOURCE_DIR"]).resolve()
     diff_path = Path(os.environ["PR_DIFF_FILE"]).resolve()
+    sandbox_proxy_env, original_proxy_env = take_sandbox_proxy_env()
 
     output_dir = automation_dir / "generated-tests"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -233,12 +349,29 @@ def _main():
 
         print("Starting OpenHands Docker sandbox...")
 
-        with DockerWorkspace(
-            server_image=server_image,
-            platform=docker_platform,
-            network="bridge",
-            forward_env=["SESSION_API_KEY", "OH_SESSION_API_KEYS_0"],
-        ) as workspace:
+        sandbox_network = os.getenv("OH_SANDBOX_NETWORK")
+        if not sandbox_network:
+            raise RuntimeError(
+                "OH_SANDBOX_NETWORK is required; refusing to create an "
+                "unrestricted sandbox network."
+            )
+
+        # DockerWorkspace copies forward_env from the host process environment
+        # at construction time. Expose proxy variables only for that moment so
+        # the host-side LLM client never uses the package proxy.
+        expose_sandbox_proxy_env(sandbox_proxy_env)
+        try:
+            workspace_manager = DockerWorkspace(
+                server_image=server_image,
+                platform=docker_platform,
+                network=sandbox_network,
+                forward_env=UNTRUSTED_FORWARD_ENV,
+            )
+        finally:
+            restore_sandbox_proxy_env(original_proxy_env)
+
+        with workspace_manager as workspace:
+            block_embedded_dns(workspace)
 
             # Transfer PR source code into the isolated workspace.
             upload = workspace.file_upload(
