@@ -318,6 +318,43 @@ def test_block_embedded_dns_installs_netns_rules_and_verifies(monkeypatch):
     assert "socket.create_connection" in gt.DNS_TCP_PROBE_COMMAND
 
 
+def test_block_embedded_dns_inserts_drop_rules_at_chain_head(monkeypatch):
+    calls = []
+    commands = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        if args[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(args, 0, stdout="4242\n")
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(gt.subprocess, "run", fake_run)
+    workspace = SimpleNamespace(
+        _container_id="container-abc",
+        execute_command=lambda command: commands.append(command) or SimpleNamespace(
+            exit_code=0, stdout="", stderr=""
+        ),
+    )
+
+    gt.block_embedded_dns(workspace)
+
+    prefix = ["sudo", "nsenter", "-t", "4242", "-n"]
+    for protocol in ("udp", "tcp"):
+        assert prefix + [
+            "iptables", "-I", "OUTPUT", "1",
+            "-d", "127.0.0.11/32", "-p", protocol, "--dport", "53",
+            "-j", "DROP",
+        ] in calls
+        assert prefix + [
+            "ip6tables", "-I", "OUTPUT", "1",
+            "-d", "::1/128", "-p", protocol, "--dport", "53",
+            "-j", "DROP",
+        ] in calls
+
+    assert not any("-A" in call for call in calls)
+    assert commands == [gt.DNS_UDP_PROBE_COMMAND, gt.DNS_TCP_PROBE_COMMAND]
+
+
 def test_block_embedded_dns_fails_closed_when_probe_still_answers(monkeypatch):
     monkeypatch.setattr(
         gt.subprocess,
