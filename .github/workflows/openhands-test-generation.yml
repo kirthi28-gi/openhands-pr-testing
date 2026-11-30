@@ -111,7 +111,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.head_sha }}
           TARGET_REPOSITORY: ${{ inputs.target_repository || github.repository }}
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.MINI_REPO_READ_TOKEN }}
         run: |
           AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" -C pr-source fetch "https://github.com/${TARGET_REPOSITORY}.git" "$BASE_SHA"
@@ -378,7 +378,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.head_sha }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
           TARGET_REPOSITORY: ${{ inputs.target_repository || github.repository }}
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.MINI_REPO_READ_TOKEN }}
         run: |
           set -euo pipefail
           AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
