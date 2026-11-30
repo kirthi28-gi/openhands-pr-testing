@@ -81,6 +81,18 @@ jobs:
           for package in packages:
               print(f"{package}: {version(package)}")
 
+          sdk_version = version("openhands-sdk")
+          signature = inspect.signature(Conversation)
+          parameter = signature.parameters.get("max_iteration_per_run")
+          if parameter is None:
+              raise RuntimeError(
+                  f"openhands-sdk {sdk_version} Conversation does not support "
+                  "'max_iteration_per_run'; generation requires a compatible SDK."
+              )
+          print(f"openhands-sdk version: {sdk_version}")
+          print(f"max_iteration_per_run parameter: {parameter}")
+          print(f"max_iteration_per_run default: {parameter.default}")
+
           print("\\nConversation API:")
           for method_name in ["send_message", "run", "close"]:
               method = getattr(Conversation, method_name, None)
@@ -192,7 +204,7 @@ jobs:
       - name: Generate and execute tests in OpenHands sandbox
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          LLM_MODEL: gpt-6-luna
+          LLM_MODEL: gpt-5.4-mini
           LLM_BASE_URL: https://api.openai.com/v1
 
           PR_TITLE: ${{ github.event.pull_request.title }}

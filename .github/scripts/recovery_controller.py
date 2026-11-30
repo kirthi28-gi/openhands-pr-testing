@@ -244,7 +244,7 @@ def _recover_staged_script(
 
         llm = LLM(
             usage_id="orchestration-recovery",
-            model=env.get("LLM_MODEL", "gpt-6-luna"),
+            model=env.get("LLM_MODEL", "gpt-5.4-mini"),
             api_key=SecretStr(api_key),
             base_url=env.get("LLM_BASE_URL", "https://api.openai.com/v1"),
             max_output_tokens=2000,
@@ -273,7 +273,11 @@ def _recover_staged_script(
             if result.exit_code != 0:
                 raise RuntimeError(result.stderr or result.stdout or "could not extract scripts")
             agent = get_default_agent(llm=llm, cli_mode=True)
-            conversation = Conversation(agent=agent, workspace=workspace)
+            conversation = Conversation(
+                agent=agent,
+                workspace=workspace,
+                max_iteration_per_run=100,
+            )
             try:
                 conversation.send_message(_orchestration_recovery_prompt(failure, env))
                 conversation.run()

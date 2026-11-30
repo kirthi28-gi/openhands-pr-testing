@@ -140,6 +140,51 @@ def create_source_archive(repo_path, diff_path, archive_path):
 
 
 
+def write_fallback_report(output_dir: Path, reason: str) -> Path:
+    """Write the harness fallback report when the agent report is unavailable."""
+    path = output_dir / "openhands-report.json"
+    path.write_text(json.dumps({
+        "result": "failed",
+        "limitations": [
+            "Environment preparation failed or agent report was unavailable.",
+            reason,
+        ],
+        "modified_files": [],
+        "proposed_patches": [],
+        "verified_test_results": [],
+    }, indent=2), encoding="utf-8")
+    return path
+
+
+def final_failure_error(
+    *,
+    environment_ready: bool,
+    test_suite_executed: bool,
+    test_result,
+    conversation_error: str | None,
+    environment_verification: dict,
+    report_valid: bool,
+) -> RuntimeError | None:
+    """Choose the terminal error, never masking a failed verification as a test failure."""
+    if not environment_ready or not test_suite_executed:
+        details = "\n".join(environment_verification.get("failures", [])) or "(none)"
+        return RuntimeError(
+            "Test generation could not proceed because independent environment "
+            "verification failed.\n"
+            f"Test suite executed: {'yes' if test_suite_executed else 'no'}\n"
+            f"Agent/conversation error (full traceback):\n{conversation_error or '(none)'}\n"
+            f"Environment verification failures:\n{details}"
+        )
+    if test_result.exit_code != 0:
+        return RuntimeError(
+            "Repository test command reported failures. "
+            "See the GitHub Actions logs for details."
+        )
+    if not report_valid:
+        return RuntimeError("Agent report failed schema or evidence validation.")
+    return None
+
+
 def get_changed_files(repo_path, base_sha, head_sha):
     """Get files changed between the PR base and head commits."""
     result = subprocess.run(
@@ -315,7 +360,7 @@ def _main():
 
     llm = LLM(
         usage_id="pr-test-generation",
-        model=os.getenv("LLM_MODEL", "gpt-6-luna"),
+        model=os.getenv("LLM_MODEL", "gpt-5.4-mini"),
         api_key=SecretStr(api_key),
         base_url=os.getenv(
             "LLM_BASE_URL",
@@ -414,6 +459,7 @@ def _main():
             conversation = Conversation(
                 agent=agent,
                 workspace=workspace,
+                max_iteration_per_run=100,
             )
 
             prompt = f"""
@@ -610,6 +656,8 @@ Do not stop after describing the tests. Create the files.
             repository_tests_initial_integrity = None
             agent_error = None
             conversation_error = None
+            conversation_exception = None
+            test_suite_executed = False
 
             try:
                 # Remove stale readiness markers before agent preparation.
@@ -651,6 +699,7 @@ Do not stop after describing the tests. Create the files.
                     conversation.run()
                 except Exception as exc:
                     agent_error = type(exc).__name__
+                    conversation_exception = exc
                     conversation_error = traceback.format_exc()
 
                 # Existing generated tests are immutable; new tests may be
@@ -789,6 +838,7 @@ Do not stop after describing the tests. Create the files.
                 if environment_ready:
                     try:
                         test_command = sandbox_test_command(validated_command)
+                        test_suite_executed = True
                         test_result, attempt_records = run_repair_loop(
                             workspace,
                             conversation,
@@ -887,16 +937,7 @@ Do not stop after describing the tests. Create the files.
                     destination_path=str(output_dir / "openhands-report.json"),
                 )
             if not report_download.success:
-                (output_dir / "openhands-report.json").write_text(json.dumps({
-                    "result": "failed",
-                    "limitations": [
-                        "Environment preparation failed or agent report was unavailable.",
-                        report_download.error,
-                    ],
-                    "modified_files": [],
-                    "proposed_patches": [],
-                    "verified_test_results": [],
-                }, indent=2), encoding="utf-8")
+                write_fallback_report(output_dir, report_download.error)
 
             report_path = output_dir / "openhands-report.json"
             report = load_agent_report(report_path, attempt_records)
@@ -959,6 +1000,7 @@ Do not stop after describing the tests. Create the files.
                 "application_diff_valid": patch_capture_valid,
                 "harness_final_exit_code": test_result.exit_code,
                 "environment_ready": environment_ready,
+                "test_suite_executed": test_suite_executed,
                 "validated_test_command": validated_command,
                 "final_failure_category": final_failure_category(
                     report, attempt_records, environment_ready
@@ -1120,15 +1162,18 @@ Do not stop after describing the tests. Create the files.
                         f"Machine-readable report and patches: `openhands-report.json` artifact.\n"
                     )
 
-            if test_result.exit_code != 0:
-                raise RuntimeError(
-                    "Repository test command reported failures. "
-                    "See the GitHub Actions logs for details."
-                )
-            if not report["report_valid"]:
-                raise RuntimeError(
-                    "Agent report failed schema or evidence validation."
-                )
+            failure = final_failure_error(
+                environment_ready=environment_ready,
+                test_suite_executed=test_suite_executed,
+                test_result=test_result,
+                conversation_error=conversation_error,
+                environment_verification=environment_verification,
+                report_valid=report["report_valid"],
+            )
+            if failure is not None:
+                if conversation_exception is not None:
+                    raise failure from conversation_exception
+                raise failure
 
             validation_marker.unlink(missing_ok=True)
             print("OpenHands test generation and execution completed.")
