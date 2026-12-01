@@ -68,13 +68,23 @@ def _docker_exec(container_id: str, command: str, *, user: str = "root", timeout
 
 
 def _docker_exec_checked(container_id: str, command: str, *, user: str = "root", timeout: int = 120) -> str:
+    print(f"[sandbox-debug] Running container setup command as {user}", flush=True)
     result = _docker_exec(container_id, command, user=user, timeout=timeout)
+
     if result.returncode != 0:
-        stdout = (result.stdout or "")[-4000:]
-        stderr = (result.stderr or "")[-4000:]
+        stdout = (result.stdout or "")[-8000:]
+        stderr = (result.stderr or "")[-8000:]
+        print(f"[sandbox-debug] Command exit code: {result.returncode}", flush=True)
+        print(f"[sandbox-debug] Command stdout:\n{stdout}", flush=True)
+        print(f"[sandbox-debug] Command stderr:\n{stderr}", flush=True)
+        print(f"[sandbox-debug] Full command:\n{command}", flush=True)
+
         raise RuntimeError(
-            f"Container setup command failed (exit {result.returncode}): {command}\n{stdout}\n{stderr}"
+            f"Container setup command failed (exit {result.returncode}). "
+            "See sandbox-debug output above."
         )
+
+    print("[sandbox-debug] Container setup command succeeded", flush=True)
     return result.stdout
 
 
