@@ -112,6 +112,13 @@ if ! id openhands >/dev/null 2>&1; then
 fi
 
 # Remove sudo/capability escalation paths for the runner.
+echo "[hardening-debug] openhands user:"
+id openhands || true
+echo "[hardening-debug] sudo group:"
+getent group sudo || true
+echo "[hardening-debug] deluser command:"
+command -v deluser || true
+
 if getent group sudo >/dev/null 2>&1; then
   deluser openhands sudo >/dev/null 2>&1 || true
 fi
