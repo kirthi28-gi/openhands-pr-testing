@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -172,9 +173,16 @@ def github_request(method, url, token, payload=None):
             "User-Agent": "OpenHands-PR-Test-Reporter",
         },
     )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        body = response.read()
-        return json.loads(body) if body else {}, response.headers
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            body = response.read()
+            return json.loads(body) if body else {}, response.headers
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        print(f"GitHub API request failed: HTTP {exc.code} {exc.reason}")
+        if error_body:
+            print("GitHub API response:", clean_text(error_body, 1000))
+        raise
 
 
 def find_owned_comment(comments):
