@@ -1,0 +1,93 @@
+name: Docker CA Startup Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-ca-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Create test CA certificate
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/oh-ca-test"
+
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$RUNNER_TEMP/oh-ca-test/gateway.key" \
+            -out "$RUNNER_TEMP/oh-ca-test/gateway.pem" \
+            -days 1 \
+            -subj "/CN=172.28.0.1" \
+            -addext "subjectAltName=IP:172.28.0.1"
+
+          chmod 644 "$RUNNER_TEMP/oh-ca-test/gateway.pem"
+
+          test -s "$RUNNER_TEMP/oh-ca-test/gateway.pem"
+          echo "Test CA certificate created."
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install OpenHands workspace
+        run: |
+          python -m pip install --upgrade pip
+          pip install "openhands-sdk==1.65.0" "openhands-workspace==1.65.0"
+
+      - name: Test DockerWorkspace startup with mounted CA
+        env:
+          CA_HOST: ${{ runner.temp }}/oh-ca-test/gateway.pem
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from openhands.workspace import DockerWorkspace
+
+          ca_host = Path(os.environ["CA_HOST"])
+
+          if not ca_host.is_file():
+              raise RuntimeError(f"Host CA missing: {ca_host}")
+
+          if not os.access(ca_host, os.R_OK):
+              raise RuntimeError("Host CA is not readable")
+
+          print("Host CA exists and is readable.")
+
+          original_ssl_cert_file = os.environ.get("SSL_CERT_FILE")
+          os.environ["SSL_CERT_FILE"] = "/workspace/oh-llm-gateway-ca.pem"
+
+          try:
+              workspace = DockerWorkspace(
+                  server_image="ghcr.io/openhands/agent-server:latest-python",
+                  forward_env=["SSL_CERT_FILE"],
+                  volumes=[
+                      f"{ca_host}:/workspace/oh-llm-gateway-ca.pem:ro"
+                  ],
+              )
+          finally:
+              if original_ssl_cert_file is None:
+                  os.environ.pop("SSL_CERT_FILE", None)
+              else:
+                  os.environ["SSL_CERT_FILE"] = original_ssl_cert_file
+
+          try:
+              with workspace:
+                  print("DockerWorkspace started successfully.")
+                  result = workspace.execute_command(
+                      "test -s /workspace/oh-llm-gateway-ca.pem"
+                  )
+                  if result.exit_code != 0:
+                      raise RuntimeError("Mounted CA is missing inside container")
+
+                  print("Mounted CA is readable inside container.")
+          finally:
+              print("Docker CA startup test completed.")
+          PY
