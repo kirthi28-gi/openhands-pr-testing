@@ -249,7 +249,9 @@ su -s /bin/bash openhands -c "cat /tmp/root-only-secret" >/tmp/iso.out 2>&1 && f
 pass "runner-read-root-tmp"
 
 # Runner cannot read /proc/1/environ or agent-server process environ/cmdline.
-AGENT_PID="$(pgrep -f openhands-agent-server | head -n1 || true)"
+echo "[isolation-debug] matching container processes:"
+ps -eo pid,ppid,uid,gid,comm,args | grep -E 'PID|uvicorn|openhands|tini' || true
+AGENT_PID="$(ps -eo pid=,comm=,args= | awk '$2 == "python" && $0 ~ /openhands-agent-server/ {print $1; exit}')"
 if [ -n "$AGENT_PID" ]; then
   echo "[isolation-debug] selected agent PID: $AGENT_PID"
   ps -o pid=,uid=,gid=,comm= -p "$AGENT_PID" || true
@@ -258,7 +260,7 @@ if [ -n "$AGENT_PID" ]; then
   su -s /bin/bash openhands -c "cat /proc/$AGENT_PID/cmdline" >/tmp/iso.out 2>&1 && fail "runner-read-agent-cmdline"
   pass "runner-read-agent-cmdline"
 else
-  echo "ISOLATION_SKIP:agent-process-not-found"
+  fail "agent-process-not-found"
 fi
 
 # Runner cannot read /proc/1/environ.
