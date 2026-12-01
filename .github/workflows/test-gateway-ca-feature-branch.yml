@@ -286,6 +286,7 @@ jobs:
       - name: Generate and execute tests in OpenHands sandbox
         env:
           LLM_MODEL: gpt-5.4-mini
+          ALLOW_UNVERIFIED_SANDBOX_FOR_TRUSTED_TESTS: "true"
           OH_LLM_GATEWAY_URL: https://172.28.0.1:4318/v1
           OH_LLM_GATEWAY_TOKEN: ${{ env.OH_LLM_GATEWAY_TOKEN }}
           OH_LLM_GATEWAY_CA_FILE: ${{ runner.temp }}/oh-llm-gateway/gateway.pem

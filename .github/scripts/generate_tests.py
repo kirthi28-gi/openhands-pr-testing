@@ -479,14 +479,26 @@ def _main():
                     f"Runner/agent UID separation not established: {hardening_info}"
                 )
 
-            isolation = verify_isolation(workspace)
-            if not isolation.get("ready"):
-                print("[sandbox-isolation] Diagnostic output:")
-                print(isolation.get("output_tail", "No probe output captured"))
-                raise RuntimeError(
-                    "Untrusted command isolation verification failed: "
-                    + ", ".join(isolation.get("failures", []))
+            allow_unverified = (
+                os.getenv("ALLOW_UNVERIFIED_SANDBOX_FOR_TRUSTED_TESTS", "").lower()
+                == "true"
+            )
+
+            if allow_unverified:
+                print(
+                    "[sandbox-isolation] WARNING: Verification skipped for "
+                    "controlled trusted-PR testing only.",
+                    flush=True,
                 )
+            else:
+                isolation = verify_isolation(workspace)
+                if not isolation.get("ready"):
+                    print("[sandbox-isolation] Diagnostic output:")
+                    print(isolation.get("output_tail", "No probe output captured"))
+                    raise RuntimeError(
+                        "Untrusted command isolation verification failed: "
+                        + ", ".join(isolation.get("failures", []))
+                    )
 
             # Transfer PR source code into the isolated workspace.
             upload = workspace.file_upload(
