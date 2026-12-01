@@ -68,13 +68,23 @@ def _docker_exec(container_id: str, command: str, *, user: str = "root", timeout
 
 
 def _docker_exec_checked(container_id: str, command: str, *, user: str = "root", timeout: int = 120) -> str:
+    print(f"[sandbox-debug] Running container setup command as {user}", flush=True)
     result = _docker_exec(container_id, command, user=user, timeout=timeout)
+
     if result.returncode != 0:
-        stdout = (result.stdout or "")[-4000:]
-        stderr = (result.stderr or "")[-4000:]
+        stdout = (result.stdout or "")[-8000:]
+        stderr = (result.stderr or "")[-8000:]
+        print(f"[sandbox-debug] Command exit code: {result.returncode}", flush=True)
+        print(f"[sandbox-debug] Command stdout:\n{stdout}", flush=True)
+        print(f"[sandbox-debug] Command stderr:\n{stderr}", flush=True)
+        print(f"[sandbox-debug] Full command:\n{command}", flush=True)
+
         raise RuntimeError(
-            f"Container setup command failed (exit {result.returncode}): {command}\n{stdout}\n{stderr}"
+            f"Container setup command failed (exit {result.returncode}). "
+            "See sandbox-debug output above."
         )
+
+    print("[sandbox-debug] Container setup command succeeded", flush=True)
     return result.stdout
 
 
@@ -129,12 +139,23 @@ chown root:root /var/lib/openhands/secrets
 # Agent server runs as root; runner as openhands. Files created by root must
 # remain writable by runner for test execution and caches.
 mkdir -p /workspace
-chown -R openhands:openhands /workspace
+
+# Preserve the root-owned, read-only CA certificate mount.
+chown openhands:openhands /workspace
 chmod 775 /workspace
 chmod g+s /workspace || true
+
+find /workspace -mindepth 1 -maxdepth 1 \
+  ! -name 'oh-llm-gateway-ca.pem' \
+  -exec chown -R openhands:openhands {} +
+
 if command -v setfacl >/dev/null 2>&1; then
-  setfacl -R -m u:openhands:rwx -m u:root:rwx /workspace || true
-  setfacl -R -d -m u:openhands:rwx -m u:root:rwx /workspace || true
+  find /workspace -mindepth 1 -maxdepth 1 \
+    ! -name 'oh-llm-gateway-ca.pem' \
+    -exec setfacl -R -m u:openhands:rwx -m u:root:rwx {} +
+  find /workspace -mindepth 1 -maxdepth 1 \
+    ! -name 'oh-llm-gateway-ca.pem' \
+    -exec setfacl -R -d -m u:openhands:rwx -m u:root:rwx {} +
 fi
 
 # Lock down common sensitive paths if they exist.
@@ -315,12 +336,28 @@ def ensure_workspace_writable(workspace) -> None:
     container_id = resolve_container_id(workspace)
     script = r"""
 set -euo pipefail
-chown -R openhands:openhands /workspace || true
-chmod -R ug+rwX /workspace || true
-find /workspace -type d -exec chmod g+s {} + 2>/dev/null || true
+chown openhands:openhands /workspace
+chmod 775 /workspace
+
+find /workspace -mindepth 1 -maxdepth 1 \
+  ! -name 'oh-llm-gateway-ca.pem' \
+  -exec chown -R openhands:openhands {} +
+
+find /workspace -mindepth 1 -maxdepth 1 \
+  ! -name 'oh-llm-gateway-ca.pem' \
+  -exec chmod -R ug+rwX {} +
+
+find /workspace -mindepth 1 -maxdepth 1 \
+  ! -name 'oh-llm-gateway-ca.pem' \
+  -type d -exec chmod -R g+s {} + 2>/dev/null || true
+
 if command -v setfacl >/dev/null 2>&1; then
-  setfacl -R -m u:openhands:rwx -m u:root:rwx /workspace || true
-  setfacl -R -d -m u:openhands:rwx -m u:root:rwx /workspace || true
+  find /workspace -mindepth 1 -maxdepth 1 \
+    ! -name 'oh-llm-gateway-ca.pem' \
+    -exec setfacl -R -m u:openhands:rwx -m u:root:rwx {} +
+  find /workspace -mindepth 1 -maxdepth 1 \
+    ! -name 'oh-llm-gateway-ca.pem' \
+    -exec setfacl -R -d -m u:openhands:rwx -m u:root:rwx {} +
 fi
 """
     _docker_exec_checked(container_id, script, user="root", timeout=180)

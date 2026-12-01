@@ -452,7 +452,13 @@ def _main():
                 platform=docker_platform,
                 network=sandbox_network,
                 forward_env=[*UNTRUSTED_FORWARD_ENV, "OH_CONVERSATIONS_PATH"],
-                volumes=[f"{conv_host_dir}:{TRUSTED_CONVERSATIONS_PATH}:rw"],
+                volumes=[
+                    f"{conv_host_dir}:{TRUSTED_CONVERSATIONS_PATH}:rw",
+                    (
+                        f"{os.environ['OH_LLM_GATEWAY_CA_FILE']}:"
+                        f"{GATEWAY_CA_CONTAINER_PATH}:ro"
+                    ),
+                ],
             )
         finally:
             restore_sandbox_proxy_env(original_proxy_env)
@@ -472,20 +478,6 @@ def _main():
                 raise RuntimeError(
                     f"Runner/agent UID separation not established: {hardening_info}"
                 )
-
-            # Upload only the public CA certificate. The gateway private key
-            # and the real upstream key never leave the trusted runner.
-            ca_upload = workspace.file_upload(
-                source_path=os.environ["OH_LLM_GATEWAY_CA_FILE"],
-                destination_path=GATEWAY_CA_CONTAINER_PATH,
-            )
-            if not ca_upload.success:
-                raise RuntimeError(f"Could not upload gateway CA: {ca_upload.error}")
-            ca_permissions = workspace.execute_command(
-                f"chmod 0644 {GATEWAY_CA_CONTAINER_PATH}"
-            )
-            if ca_permissions.exit_code != 0:
-                raise RuntimeError("Could not protect the gateway CA in the sandbox")
 
             isolation = verify_isolation(workspace)
             if not isolation.get("ready"):
