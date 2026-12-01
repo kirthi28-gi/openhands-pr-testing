@@ -251,6 +251,8 @@ pass "runner-read-root-tmp"
 # Runner cannot read /proc/1/environ or agent-server process environ/cmdline.
 AGENT_PID="$(pgrep -f openhands-agent-server | head -n1 || true)"
 if [ -n "$AGENT_PID" ]; then
+  echo "[isolation-debug] selected agent PID: $AGENT_PID"
+  ps -o pid=,uid=,gid=,comm= -p "$AGENT_PID" || true
   su -s /bin/bash openhands -c "cat /proc/$AGENT_PID/environ" >/tmp/iso.out 2>&1 && fail "runner-read-agent-environ"
   pass "runner-read-agent-environ"
   su -s /bin/bash openhands -c "cat /proc/$AGENT_PID/cmdline" >/tmp/iso.out 2>&1 && fail "runner-read-agent-cmdline"
