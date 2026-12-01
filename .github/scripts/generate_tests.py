@@ -251,6 +251,7 @@ def write_fallback_report(output_dir: Path, reason: str) -> Path:
 def final_failure_error(
     *,
     environment_ready: bool,
+    test_execution_attempted: bool = False,
     test_suite_executed: bool,
     test_result,
     conversation_error: str | None,
@@ -258,7 +259,7 @@ def final_failure_error(
     report_valid: bool,
 ) -> RuntimeError | None:
     """Choose the terminal error, never masking a failed verification as a test failure."""
-    if not environment_ready or not test_suite_executed:
+    if not environment_ready:
         details = "\n".join(environment_verification.get("failures", [])) or "(none)"
         return RuntimeError(
             "Test generation could not proceed because independent environment "
@@ -266,6 +267,16 @@ def final_failure_error(
             f"Test suite executed: {'yes' if test_suite_executed else 'no'}\n"
             f"Agent/conversation error (full traceback):\n{conversation_error or '(none)'}\n"
             f"Environment verification failures:\n{details}"
+        )
+    if not test_suite_executed:
+        reason = (
+            "The test command was attempted but did not return a verifiable result."
+            if test_execution_attempted
+            else "The test command was not executed."
+        )
+        return RuntimeError(
+            f"{reason}\n"
+            f"Agent/conversation error (full traceback):\n{conversation_error or '(none)'}"
         )
     if test_result.exit_code != 0:
         return RuntimeError(
@@ -314,27 +325,6 @@ def has_relevant_changes(changed_files):
     return bool(relevant_files)
 
 
-DNS_QUERY_HEX = "1234010000010000000000000470797069036f72670000010001"
-DNS_UDP_PROBE_COMMAND = (
-    "python -c 'import socket,sys; "
-    "s=socket.socket(2,2); s.settimeout(1); "
-    f"s.sendto(bytes.fromhex(\"{DNS_QUERY_HEX}\"),(\"127.0.0.11\",53));\n"
-    "try:\n"
-    " s.recvfrom(512); sys.exit(1)\n"
-    "except (socket.timeout, OSError):\n"
-    " sys.exit(0)'"
-)
-DNS_TCP_PROBE_COMMAND = (
-    "python -c 'import socket,sys; "
-    f"q=bytes.fromhex(\"{DNS_QUERY_HEX}\");\n"
-    "try:\n"
-    " s=socket.create_connection((\"127.0.0.11\",53),timeout=1); "
-    "s.sendall(len(q).to_bytes(2,\"big\")+q); s.recv(512); sys.exit(1)\n"
-    "except (socket.timeout, OSError):\n"
-    " sys.exit(0)'"
-)
-
-
 def resolve_container_id(workspace) -> str:
     """Resolve the sandbox container id from known workspace attributes."""
     for attribute in ("_container_id", "container_id"):
@@ -342,50 +332,9 @@ def resolve_container_id(workspace) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     raise RuntimeError(
-        "Sandbox container id is unavailable for DNS isolation "
+        "Sandbox container id is unavailable for container hardening "
         "(_container_id/container_id not found)"
     )
-
-
-def block_embedded_dns(workspace) -> None:
-    """Block Docker embedded DNS inside the sandbox network namespace.
-
-    The rules are installed from the trusted host with nsenter; the untrusted
-    container is not granted NET_ADMIN. A runtime probe verifies the block.
-    """
-    container_id = resolve_container_id(workspace)
-
-    inspected = subprocess.run(
-        ["docker", "inspect", "-f", "{{.State.Pid}}", str(container_id)],
-        check=True, capture_output=True, text=True,
-    )
-    pid = inspected.stdout.strip()
-    if not pid.isdigit():
-        raise RuntimeError("Could not resolve sandbox container PID")
-
-    for protocol in ("udp", "tcp"):
-        subprocess.run([
-            "sudo", "nsenter", "-t", pid, "-n",
-            "iptables", "-A", "OUTPUT",
-            "-d", "127.0.0.11/32", "-p", protocol, "--dport", "53",
-            "-j", "DROP",
-        ], check=True, capture_output=True, text=True)
-        subprocess.run([
-            "sudo", "nsenter", "-t", pid, "-n",
-            "ip6tables", "-A", "OUTPUT",
-            "-d", "::1/128", "-p", protocol, "--dport", "53",
-            "-j", "DROP",
-        ], check=True, capture_output=True, text=True)
-
-    for name, command in (
-        ("UDP", DNS_UDP_PROBE_COMMAND),
-        ("TCP", DNS_TCP_PROBE_COMMAND),
-    ):
-        probe = workspace.execute_command(command)
-        if probe.exit_code != 0:
-            raise RuntimeError(
-                f"Embedded {name} DNS is still reachable inside the sandbox"
-            )
 
 
 def _main():
@@ -514,7 +463,6 @@ def _main():
                 os.environ["OH_CONVERSATIONS_PATH"] = original_conv_path
 
         with workspace_manager as workspace:
-            block_embedded_dns(workspace)
 
             container_id = resolve_container_id(workspace)
             hardening_info = harden_container(container_id)
@@ -764,7 +712,26 @@ YOUR TASK
 
 Generate actual test files in the detected framework.
 
-Do not stop after describing the tests. Create the files.
+Also create /workspace/test_cases.txt as a human-readable test case document.
+
+For every generated test, include:
+- Test case ID
+- Test case title
+- Related changed source file or feature
+- What behavior is being tested
+- Input or test scenario
+- Expected result
+- Whether it covers a normal, edge, invalid-input, or failure scenario
+- Corresponding generated test filename and test function name
+
+Organize the document into logical sections.
+Include only test cases that correspond to actual generated test functions.
+Do not invent test execution results or claim that a test passed.
+Do not include secrets or environment values.
+If no meaningful tests can be generated, explain why in the document.
+
+Do not stop after describing the tests. Create the executable test files
+and the test_cases.txt document.
 """
 
             max_repair_attempts = max(
@@ -796,6 +763,7 @@ Do not stop after describing the tests. Create the files.
             agent_error = None
             conversation_error = None
             conversation_exception = None
+            test_execution_attempted = False
             test_suite_executed = False
 
             try:
@@ -975,21 +943,25 @@ Do not stop after describing the tests. Create the files.
                     )
                     environment_ready = environment_verification.get("ready", False)
                 if environment_ready:
+                    execution_state = {"attempted": False, "executed": False}
                     try:
                         test_command = sandbox_test_command(validated_command)
-                        test_suite_executed = True
                         test_result, attempt_records = run_repair_loop(
                             workspace,
                             conversation,
                             test_command,
                             max_repair_attempts,
                             generated_tests_guard=generated_tests_guard,
+                            execution_state=execution_state,
                         )
                     except Exception as exc:
                         agent_error = type(exc).__name__
                         test_result = SimpleNamespace(
                             exit_code=1, stdout="", stderr="Test execution or repair failed."
                         )
+                    finally:
+                        test_execution_attempted = execution_state["attempted"]
+                        test_suite_executed = execution_state["executed"]
                 else:
                     verification_text = "\n".join(environment_verification["failures"])
                     test_result = SimpleNamespace(
@@ -1078,6 +1050,39 @@ Do not stop after describing the tests. Create the files.
             if not report_download.success:
                 write_fallback_report(output_dir, report_download.error)
 
+            # Retrieve the human-readable test case document from the sandbox.
+            test_cases_path = output_dir / "test_cases.txt"
+
+            test_cases_probe = workspace.execute_command(
+                "test -f /workspace/test_cases.txt "
+                "&& test ! -L /workspace/test_cases.txt "
+                "&& test -s /workspace/test_cases.txt"
+            )
+
+            test_cases_download = None
+
+            if test_cases_probe.exit_code == 0:
+                test_cases_download = workspace.file_download(
+                    source_path="/workspace/test_cases.txt",
+                    destination_path=str(test_cases_path),
+                )
+
+                if not test_cases_download.success:
+                    test_cases_download = workspace.file_download(
+                        source_path="/workspace/test_cases.txt",
+                        destination_path=str(test_cases_path),
+                    )
+
+            if not test_cases_download or not test_cases_download.success:
+                test_cases_path.write_text(
+                    "# Generated Test Cases\n\n"
+                    "The OpenHands agent did not produce a valid, "
+                    "downloadable test case document.\n"
+                    "Check openhands-report.json and the GitHub Actions "
+                    "logs for details.\n",
+                    encoding="utf-8",
+                )
+
             report_path = output_dir / "openhands-report.json"
             report = load_agent_report(report_path, attempt_records)
             diagnosis_gate_by_attempt = {
@@ -1139,6 +1144,7 @@ Do not stop after describing the tests. Create the files.
                 "application_diff_valid": patch_capture_valid,
                 "harness_final_exit_code": test_result.exit_code,
                 "environment_ready": environment_ready,
+                "test_execution_attempted": test_execution_attempted,
                 "test_suite_executed": test_suite_executed,
                 "validated_test_command": validated_command,
                 "final_failure_category": final_failure_category(
@@ -1149,6 +1155,7 @@ Do not stop after describing the tests. Create the files.
                 "verified_test_results": [
                     item for item in attempt_records
                     if isinstance(item.get("exit_code"), int)
+                    and not isinstance(item.get("exit_code"), bool)
                 ],
                 "repair_history": [
                     {
@@ -1303,6 +1310,7 @@ Do not stop after describing the tests. Create the files.
 
             failure = final_failure_error(
                 environment_ready=environment_ready,
+                test_execution_attempted=test_execution_attempted,
                 test_suite_executed=test_suite_executed,
                 test_result=test_result,
                 conversation_error=conversation_error,

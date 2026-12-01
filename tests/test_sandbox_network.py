@@ -385,54 +385,6 @@ def test_workflow_cleanup_continues_after_firewall_failure(tmp_path):
     assert "Cleanup failed for: sandbox firewall/network cleanup" in result.stdout
 
 
-def test_block_embedded_dns_installs_netns_rules_and_verifies(monkeypatch):
-    calls = []
-    commands = []
-
-    def fake_run(args, **kwargs):
-        calls.append(args)
-        if args[:2] == ["docker", "inspect"]:
-            return subprocess.CompletedProcess(args, 0, stdout="4242\n")
-        return subprocess.CompletedProcess(args, 0)
-
-    monkeypatch.setattr(gt.subprocess, "run", fake_run)
-    workspace = SimpleNamespace(
-        _container_id="container-abc",
-        execute_command=lambda command: commands.append(command) or SimpleNamespace(
-            exit_code=0, stdout="", stderr=""
-        ),
-    )
-
-    gt.block_embedded_dns(workspace)
-
-    assert any("nsenter" in call for call in calls)
-    assert any("iptables" in call for call in calls if "nsenter" in call)
-    assert any("ip6tables" in call for call in calls if "nsenter" in call)
-    assert any("127.0.0.11" in " ".join(call) for call in calls)
-    assert any("::1" in " ".join(call) for call in calls)
-    assert commands == [gt.DNS_UDP_PROBE_COMMAND, gt.DNS_TCP_PROBE_COMMAND]
-    assert "socket.create_connection" in gt.DNS_TCP_PROBE_COMMAND
-
-
-def test_block_embedded_dns_fails_closed_when_probe_still_answers(monkeypatch):
-    monkeypatch.setattr(
-        gt.subprocess,
-        "run",
-        lambda args, **kwargs: subprocess.CompletedProcess(
-            args, 0, stdout="4242\n"
-        ),
-    )
-    workspace = SimpleNamespace(
-        _container_id="container-abc",
-        execute_command=lambda command: SimpleNamespace(exit_code=1, stdout="", stderr=""),
-    )
-
-    import pytest
-
-    with pytest.raises(RuntimeError, match="still reachable"):
-        gt.block_embedded_dns(workspace)
-
-
 def test_resolve_container_id_supports_known_attributes():
     assert gt.resolve_container_id(SimpleNamespace(_container_id=" abc ")) == "abc"
     assert gt.resolve_container_id(SimpleNamespace(container_id="xyz")) == "xyz"
@@ -441,21 +393,6 @@ def test_resolve_container_id_supports_known_attributes():
 def test_resolve_container_id_fails_closed_when_missing():
     with pytest.raises(RuntimeError, match="container id is unavailable"):
         gt.resolve_container_id(SimpleNamespace())
-
-
-def test_block_embedded_dns_rejects_non_numeric_pid(monkeypatch):
-    monkeypatch.setattr(
-        gt.subprocess,
-        "run",
-        lambda args, **kwargs: subprocess.CompletedProcess(args, 0, stdout="not-a-pid\n"),
-    )
-    workspace = SimpleNamespace(
-        _container_id="container-abc",
-        execute_command=lambda command: SimpleNamespace(exit_code=0),
-    )
-
-    with pytest.raises(RuntimeError, match="Could not resolve sandbox container PID"):
-        gt.block_embedded_dns(workspace)
 
 
 def _start_proxy():

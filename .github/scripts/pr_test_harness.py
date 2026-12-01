@@ -1898,9 +1898,14 @@ def run_repair_loop(
     test_command: str,
     max_repairs: int,
     generated_tests_guard=None,
+    execution_state=None,
 ):
     """Run full-suite attempts; repair only evidence-backed app bugs/regressions."""
     max_repairs = max(0, min(int(max_repairs), 3))
+    if execution_state is None:
+        execution_state = {}
+    execution_state.setdefault("attempted", False)
+    execution_state.setdefault("executed", False)
     attempts = []
     final_result = None
     pending_repair_index = None
@@ -1916,6 +1921,8 @@ def run_repair_loop(
                 "output": "",
                 "test_integrity": integrity,
                 "execution_error": "GeneratedTestIntegrityError",
+                "execution_attempted": False,
+                "executed": False,
                 "repair_decision": "human_review",
                 "repair_decision_reason": "Generated-test integrity verification failed before suite execution.",
             })
@@ -1926,6 +1933,7 @@ def run_repair_loop(
             )
             break
         try:
+            execution_state["attempted"] = True
             result = workspace.execute_command(test_command, timeout=1200)
         except Exception as exc:
             if pending_repair_index is not None:
@@ -1936,17 +1944,22 @@ def run_repair_loop(
                 "exit_code": None,
                 "output": "",
                 "execution_error": type(exc).__name__,
+                "execution_attempted": True,
+                "executed": False,
             })
             final_result = SimpleNamespace(
                 exit_code=1, stdout="", stderr="Test command execution failed."
             )
             break
+        execution_state["executed"] = True
         output = (result.stdout or "") + (result.stderr or "")
         attempts.append({
             "attempt": attempt + 1,
             "command": test_command,
             "exit_code": result.exit_code,
             "output": output[-12000:],
+            "execution_attempted": True,
+            "executed": True,
         })
         final_result = result
         test_integrity = _check_generated_tests(generated_tests_guard, "after test run")
