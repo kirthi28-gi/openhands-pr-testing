@@ -13,6 +13,7 @@ concurrency:
 permissions:
   contents: read
   pull-requests: read
+  issues: write
 
 jobs:
   generate-tests:
@@ -81,6 +82,18 @@ jobs:
           for package in packages:
               print(f"{package}: {version(package)}")
 
+          sdk_version = version("openhands-sdk")
+          signature = inspect.signature(Conversation)
+          parameter = signature.parameters.get("max_iteration_per_run")
+          if parameter is None:
+              raise RuntimeError(
+                  f"openhands-sdk {sdk_version} Conversation does not support "
+                  "'max_iteration_per_run'; generation requires a compatible SDK."
+              )
+          print(f"openhands-sdk version: {sdk_version}")
+          print(f"max_iteration_per_run parameter: {parameter}")
+          print(f"max_iteration_per_run default: {parameter.default}")
+
           print("\\nConversation API:")
           for method_name in ["send_message", "run", "close"]:
               method = getattr(Conversation, method_name, None)
@@ -120,6 +133,58 @@ jobs:
             -x "http://${OH_SANDBOX_GATEWAY}:${PACKAGE_PROXY_PORT}" \
             https://pypi.org/simple/ >/dev/null; then
             echo "Package proxy is unavailable; failing closed."
+            exit 1
+          fi
+
+      - name: Start trusted LLM gateway
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_GATEWAY_HOST: 172.28.0.1
+          LLM_GATEWAY_PORT: '4318'
+          LLM_GATEWAY_MODEL: gpt-5.4-mini
+          LLM_GATEWAY_CERT_FILE: ${{ runner.temp }}/oh-llm-gateway/gateway.pem
+          LLM_GATEWAY_KEY_FILE: ${{ runner.temp }}/oh-llm-gateway/gateway.key
+          LLM_GATEWAY_MAX_REQUESTS: '200'
+          LLM_GATEWAY_RATE_PER_MINUTE: '10'
+          LLM_GATEWAY_MAX_INPUT_TOKENS: '50000'
+          LLM_GATEWAY_MAX_OUTPUT_TOKENS: '10000'
+          LLM_GATEWAY_MAX_TOTAL_TOKENS: '60000'
+        run: |
+          set -euo pipefail
+          gateway_dir="$RUNNER_TEMP/oh-llm-gateway"
+          rm -rf "$gateway_dir"
+          mkdir -p "$gateway_dir"
+          chmod 700 "$gateway_dir"
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$gateway_dir/gateway.key" \
+            -out "$gateway_dir/gateway.pem" \
+            -days 1 -subj "/CN=172.28.0.1" \
+            -addext "subjectAltName=IP:172.28.0.1"
+          chmod 600 "$gateway_dir/gateway.key"
+          chmod 644 "$gateway_dir/gateway.pem"
+          gateway_token="$(openssl rand -hex 32)"
+          {
+            echo "OH_LLM_GATEWAY_URL=https://172.28.0.1:4318/v1"
+            echo "OH_LLM_GATEWAY_TOKEN=$gateway_token"
+            echo "OH_LLM_GATEWAY_CA_FILE=$gateway_dir/gateway.pem"
+          } >> "$GITHUB_ENV"
+          export LLM_GATEWAY_TOKEN="$gateway_token"
+          export LLM_GATEWAY_EXPIRES_AT="$(($(date +%s) + 2400))"
+          nohup python trusted/.github/scripts/llm_gateway.py \
+            > "$gateway_dir/gateway.log" 2>&1 &
+          echo $! > gateway.pid
+          gateway_code=""
+          for _ in $(seq 1 20); do
+            gateway_code="$(curl --cacert "$gateway_dir/gateway.pem" -s \
+              -o /dev/null -w '%{http_code}' --max-time 3 \
+              -H 'X-Gateway-Auth: invalid-health-probe' \
+              -H 'Content-Type: application/json' \
+              -d '{}' https://172.28.0.1:4318/v1/chat/completions || true)"
+            if [ "$gateway_code" = "401" ]; then break; fi
+            sleep 1
+          done
+          if [ "$gateway_code" != "401" ]; then
+            echo "Trusted LLM gateway health check failed; failing closed."
             exit 1
           fi
 
@@ -186,14 +251,26 @@ jobs:
             https://pypi.org/simple/ >/dev/null \
             || { echo "package-proxy probe failed"; exit 1; }
 
+          if ! docker run --rm --network "$OH_SANDBOX_NETWORK" python:3.12-slim \
+            python -c 'import socket,sys; s=socket.create_connection(("172.28.0.1",4318),timeout=5); s.close(); sys.exit(0)'; then
+            echo "gateway-connectivity probe failed"; exit 1
+          fi
+
+          if docker run --rm --network "$OH_SANDBOX_NETWORK" curlimages/curl \
+            -sf --max-time 5 -x "http://${OH_SANDBOX_GATEWAY}:${PACKAGE_PROXY_PORT}" \
+            https://api.openai.com/v1/models >/dev/null 2>&1; then
+            echo "direct-openai-via-proxy probe failed"; exit 1
+          fi
+
           docker rm -f oh-control-probe oh-target-probe >/dev/null 2>&1 || true
           echo "Sandbox network isolation probes passed."
 
       - name: Generate and execute tests in OpenHands sandbox
         env:
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          LLM_MODEL: gpt-6-luna
-          LLM_BASE_URL: https://api.openai.com/v1
+          LLM_MODEL: gpt-5.4-mini
+          OH_LLM_GATEWAY_URL: https://172.28.0.1:4318/v1
+          OH_LLM_GATEWAY_TOKEN: ${{ env.OH_LLM_GATEWAY_TOKEN }}
+          OH_LLM_GATEWAY_CA_FILE: ${{ runner.temp }}/oh-llm-gateway/gateway.pem
 
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
@@ -209,6 +286,7 @@ jobs:
         run: python trusted/.github/scripts/generate_tests.py
 
       - name: Upload generated tests
+        id: upload-tests
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -216,6 +294,17 @@ jobs:
           path: trusted/generated-tests/
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Publish test-generation results to PR
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ARTIFACT_URL: ${{ steps.upload-tests.outputs.artifact-url }}
+        run: |
+          python trusted/.github/scripts/publish_pr_results.py \
+            --artifact-dir trusted/generated-tests
 
       - name: Cleanup isolated sandbox network
         if: always()
@@ -234,6 +323,18 @@ jobs:
             if ! rm -f package-proxy.pid; then
               cleanup_failures+=("package proxy pid file removal")
             fi
+          fi
+
+          if [ -f gateway.pid ]; then
+            if ! kill "$(cat gateway.pid)" 2>/dev/null; then
+              cleanup_failures+=("trusted LLM gateway shutdown")
+            fi
+            if ! rm -f gateway.pid; then
+              cleanup_failures+=("trusted LLM gateway pid file removal")
+            fi
+          fi
+          if ! rm -rf "$RUNNER_TEMP/oh-llm-gateway"; then
+            cleanup_failures+=("gateway credential cleanup")
           fi
 
           if ! docker rm -f oh-control-probe oh-target-probe >/dev/null 2>&1; then

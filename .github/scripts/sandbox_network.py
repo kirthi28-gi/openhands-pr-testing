@@ -14,6 +14,10 @@ NETWORK_NAME = "oh-pr-sandbox"
 SUBNET = "172.28.0.0/16"
 GATEWAY = "172.28.0.1"
 PROXY_PORT = 3128
+# The trusted host-side LLM gateway. It shares the bridge gateway address but
+# uses a dedicated port so the package proxy remains a separate service.
+LLM_GATEWAY_IP = "172.28.0.1"
+LLM_GATEWAY_PORT = 4318
 CHAIN = "OH_SANDBOX_GUARD"
 METADATA = "169.254.169.254/32"
 
@@ -52,6 +56,26 @@ def _chain_exists() -> bool:
     return _iptables("-n", "-L", CHAIN, check=False).returncode == 0
 
 
+def _validate_gateway_target() -> None:
+    """Fail closed if the LLM gateway is not the dedicated sandbox gateway."""
+    if LLM_GATEWAY_IP != GATEWAY:
+        raise RuntimeError("LLM gateway IP must match the sandbox gateway")
+    if not isinstance(LLM_GATEWAY_PORT, int) or not 1 <= LLM_GATEWAY_PORT <= 65535:
+        raise RuntimeError("LLM gateway port is invalid")
+
+
+def gateway_firewall_rule() -> tuple[str, ...]:
+    """Exact, narrowly scoped ACCEPT rule for the trusted LLM gateway."""
+    _validate_gateway_target()
+    return (
+        "-s", SUBNET,
+        "-d", LLM_GATEWAY_IP,
+        "-p", "tcp",
+        "--dport", str(LLM_GATEWAY_PORT),
+        "-j", "ACCEPT",
+    )
+
+
 def configure_firewall() -> None:
     """Apply fail-closed rules for the dedicated sandbox subnet."""
     if not _chain_exists():
@@ -72,14 +96,16 @@ def configure_firewall() -> None:
         "-j", "ACCEPT",
     )
 
-    # The only new connection allowed to the gateway is the local package
-    # proxy. Everything else to the gateway, internet, or other networks is
-    # blocked.
+    # The only new connections allowed to the gateway are the local package
+    # proxy and the trusted LLM gateway. Both are scoped by source subnet,
+    # destination address and destination port. Everything else to the
+    # gateway, internet, or other networks is blocked.
     _iptables(
         "-A", CHAIN,
         "-d", GATEWAY, "-p", "tcp", "--dport", str(PROXY_PORT),
         "-j", "ACCEPT",
     )
+    _iptables("-A", CHAIN, *gateway_firewall_rule())
     _iptables("-A", CHAIN, "-d", GATEWAY, "-j", "DROP")
     _iptables("-A", CHAIN, "-j", "DROP")
 
@@ -92,6 +118,7 @@ def configure_firewall() -> None:
 
 
 def write_github_env(path: str) -> None:
+    _validate_gateway_target()
     values = {
         "OH_SANDBOX_NETWORK": NETWORK_NAME,
         "OH_SANDBOX_SUBNET": SUBNET,
@@ -102,7 +129,13 @@ def write_github_env(path: str) -> None:
         # never inherit the package proxy.
         "SANDBOX_HTTP_PROXY": f"http://{GATEWAY}:{PROXY_PORT}",
         "SANDBOX_HTTPS_PROXY": f"http://{GATEWAY}:{PROXY_PORT}",
-        "SANDBOX_NO_PROXY": "127.0.0.1,localhost,169.254.169.254",
+        # Only the gateway address bypasses the package proxy, so the sandbox
+        # LLM client can reach the trusted gateway directly. Requests to
+        # package repositories still use HTTP(S)_PROXY, and the firewall
+        # allows no other destination ports on this address.
+        "SANDBOX_NO_PROXY": (
+            f"127.0.0.1,localhost,169.254.169.254,{LLM_GATEWAY_IP}"
+        ),
     }
     with open(path, "a", encoding="utf-8") as handle:
         for key, value in values.items():
@@ -135,6 +168,9 @@ def cleanup() -> None:
             )
 
     if _chain_exists():
+        # Remove only the gateway rule this project added before tearing down
+        # our own chain. check=False keeps cleanup idempotent.
+        _iptables("-D", CHAIN, *gateway_firewall_rule(), check=False)
         _iptables("-F", CHAIN, check=False)
         _iptables("-X", CHAIN, check=False)
     if _chain_exists():

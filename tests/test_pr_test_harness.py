@@ -655,7 +655,10 @@ def test_sandbox_test_command_starts_with_clean_environment():
     command = sandbox_test_command("pytest -q")
 
     assert "env -i" in command
-    assert command.startswith("cd /workspace && env -i")
+    # Phase 4: commands run as the unprivileged runner via runuser wrapper.
+    assert "runuser -u openhands" in command
+    # env -i is passed inside the bash -lc quoting, not at the top level.
+    assert "env -i" in command
     assert "pytest -q" in command
 
 
@@ -673,3 +676,49 @@ def test_sandbox_test_command_does_not_forward_api_credentials():
     ]
     for secret in forbidden:
         assert secret not in command
+
+
+def test_integrity_failure_blocks_test_execution(monkeypatch):
+    from pr_test_harness import run_repair_loop
+
+    monkeypatch.setattr(
+        "pr_test_harness._check_generated_tests",
+        lambda guard, phase: {"unchanged": False},
+    )
+
+    class Workspace:
+        def execute_command(self, command, timeout=1200):
+            raise AssertionError("Test command must not run")
+
+    state = {"attempted": False, "executed": False}
+    result, attempts = run_repair_loop(
+        Workspace(), None, "pytest -q", 0, execution_state=state
+    )
+
+    assert state == {"attempted": False, "executed": False}
+    assert attempts[0]["execution_error"] == "GeneratedTestIntegrityError"
+    assert attempts[0]["execution_attempted"] is False
+    assert attempts[0]["executed"] is False
+
+
+def test_execution_exception_is_attempted_but_not_executed(monkeypatch):
+    from pr_test_harness import run_repair_loop
+
+    monkeypatch.setattr(
+        "pr_test_harness._check_generated_tests",
+        lambda guard, phase: {"unchanged": True},
+    )
+
+    class Workspace:
+        def execute_command(self, command, timeout=1200):
+            raise RuntimeError("Sandbox execution unavailable")
+
+    state = {"attempted": False, "executed": False}
+    result, attempts = run_repair_loop(
+        Workspace(), None, "pytest -q", 0, execution_state=state
+    )
+
+    assert state == {"attempted": True, "executed": False}
+    assert attempts[0]["execution_attempted"] is True
+    assert attempts[0]["executed"] is False
+    assert attempts[0]["exit_code"] is None
