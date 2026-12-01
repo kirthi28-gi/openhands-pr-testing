@@ -308,6 +308,34 @@ def verify_isolation(workspace) -> dict:
     if top.stderr:
         print(f"[isolation-debug] docker top error:\\n{top.stderr}", flush=True)
 
+    inspect = subprocess.run(
+        ["docker", "inspect", "-f",
+         "PIDMode={{.HostConfig.PidMode}} HostPID={{.State.Pid}} Status={{.State.Status}}",
+         container_id],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    print(f"[isolation-debug] Docker PID namespace: {inspect.stdout.strip()}", flush=True)
+    if inspect.stderr:
+        print(f"[isolation-debug] Docker inspect error: {inspect.stderr}", flush=True)
+
+    proc = _docker_exec(
+        container_id,
+        "echo '[proc-debug] PID namespace:'; readlink /proc/1/ns/pid; "
+        "echo '[proc-debug] proc mount:'; grep ' /proc ' /proc/mounts || true; "
+        "echo '[proc-debug] visible processes:'; ps -eo pid,ppid,uid,comm,args; "
+        "echo '[proc-debug] numeric proc entries:'; "
+        "ls -d /proc/[0-9]* 2>/dev/null | head -40",
+        user="root",
+        timeout=60,
+    )
+    print(f"[isolation-debug] /proc diagnostic exit code: {proc.returncode}", flush=True)
+    print(f"[isolation-debug] /proc diagnostic output:\\n{proc.stdout}", flush=True)
+    if proc.stderr:
+        print(f"[isolation-debug] /proc diagnostic error:\\n{proc.stderr}", flush=True)
+
     result = _docker_exec(container_id, isolation_probe_script(), user="root", timeout=180)
     output = (result.stdout or "") + ("\n" + result.stderr if result.stderr else "")
     checks = []
