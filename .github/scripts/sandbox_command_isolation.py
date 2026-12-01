@@ -294,6 +294,20 @@ pass "cleanup"
 def verify_isolation(workspace) -> dict:
     """Run isolation probes inside the container. Fail closed on any failure."""
     container_id = resolve_container_id(workspace)
+    print(f"[isolation-debug] container ID: {container_id}", flush=True)
+
+    top = subprocess.run(
+        ["docker", "top", container_id, "-eo", "pid,ppid,uid,gid,comm,args"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    print(f"[isolation-debug] docker top exit code: {top.returncode}", flush=True)
+    print(f"[isolation-debug] docker top output:\\n{top.stdout}", flush=True)
+    if top.stderr:
+        print(f"[isolation-debug] docker top error:\\n{top.stderr}", flush=True)
+
     result = _docker_exec(container_id, isolation_probe_script(), user="root", timeout=180)
     output = (result.stdout or "") + ("\n" + result.stderr if result.stderr else "")
     checks = []
