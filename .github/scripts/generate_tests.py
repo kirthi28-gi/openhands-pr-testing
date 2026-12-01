@@ -481,6 +481,8 @@ def _main():
 
             isolation = verify_isolation(workspace)
             if not isolation.get("ready"):
+                print("[sandbox-isolation] Diagnostic output:")
+                print(isolation.get("output_tail", "No probe output captured"))
                 raise RuntimeError(
                     "Untrusted command isolation verification failed: "
                     + ", ".join(isolation.get("failures", []))
