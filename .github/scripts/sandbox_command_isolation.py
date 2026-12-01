@@ -127,7 +127,14 @@ if [ -f /etc/sudoers.d/openhands ]; then
 fi
 # Remove any sudoers entries granting openhands access.
 if [ -d /etc/sudoers.d ]; then
-  find /etc/sudoers.d -type f -exec grep -l 'openhands' {} + 2>/dev/null | xargs -r rm -f
+  find /etc/sudoers.d -type f -exec sh -c '
+    set -e
+    for file do
+      if grep -q "openhands" "$file"; then
+        rm -f -- "$file"
+      fi
+    done
+  ' sh {} +
 fi
 if [ -f /etc/sudoers ]; then
   sed -i '/^[[:space:]]*openhands\b/d' /etc/sudoers || true
