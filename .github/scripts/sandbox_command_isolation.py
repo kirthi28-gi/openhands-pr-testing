@@ -360,6 +360,7 @@ if command -v setfacl >/dev/null 2>&1; then
     -exec setfacl -R -d -m u:openhands:rwx -m u:root:rwx {} +
 fi
 """
+    script = "set -x\\n" + script
     _docker_exec_checked(container_id, script, user="root", timeout=180)
 
 
