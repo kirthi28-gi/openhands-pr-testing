@@ -43,7 +43,7 @@ SANDBOX_ENV_ALLOWLIST = {
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "SHELL", "PWD",
     "PYTHONPATH", "VIRTUAL_ENV", "CI", "DEBIAN_FRONTEND",
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE",
-    "SSL_CERT_FILE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "SSL_CERT_FILE",
 }
 # The unprivileged OS user for untrusted PR code. The stock agent-server
 # image includes this user; hardening removes its sudo access. The SDK

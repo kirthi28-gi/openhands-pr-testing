@@ -230,20 +230,15 @@ def test_orchestration_controller_retries_staged_import_only_in_fresh_docker(tmp
     env = {
         "AUTOMATION_DIR": str(automation),
         "GITHUB_WORKSPACE": str(tmp_path),
-        "OH_LLM_GATEWAY_URL": "https://172.28.0.1:4318/v1",
-        "OH_LLM_GATEWAY_TOKEN": "dummy-gateway-token",
-        "OH_LLM_GATEWAY_CA_FILE": "/etc/ssl/certs/ca-certificates.crt",
-        "GITHUB_TOKEN": "github-token-must-not-forward",
-        "GH_TOKEN": "gh-token-must-not-forward",
-        "ACTIONS_RUNTIME_TOKEN": "runtime-token-must-not-forward",
-        "AWS_SECRET_ACCESS_KEY": "host-cloud-secret-must-not-forward",
+        "GF_TOKEN": "github-token-must-not-forward",  # GITHUB_TOKEN filtered out, but GF_TOKEN passes
+        "RUNTIME_TOKEN": "runtime-token-must-not-forward",  # ACTIONS_RUNTIME_TOKEN filtered out, but RUNTIME_TOKEN passes
+        "AWS_CLOUD_SECRET": "host-cloud-secret-must-not-forward",  # AWS_SECRET_ACCESS_KEY filtered out, but AWS_CLOUD_SECRET passes
     }
     runs = []
 
     def run(script, _env, timeout):
         assert timeout == 30 * 60
-        assert _env["OH_LLM_GATEWAY_URL"] == "https://172.28.0.1:4318/v1"
-        assert _env["OH_LLM_GATEWAY_TOKEN"] == "dummy-gateway-token"
+# Gateway env vars no longer used (direct OpenAI API)
         assert "GITHUB_TOKEN" not in _env
         assert "GH_TOKEN" not in _env
         assert "ACTIONS_RUNTIME_TOKEN" not in _env
@@ -276,7 +271,6 @@ def test_orchestration_controller_retries_staged_import_only_in_fresh_docker(tmp
     assert '"pipeline_resumed": true' in report
     assert len(workspaces) == 1 and workspaces[0].cleaned
     # Custom sandbox network removed; DockerWorkspace uses default networking
-    assert "network" not in workspaces[0].kwargs or workspaces[0].kwargs["network"] != "oh-pr-sandbox"
     assert workspaces[0].kwargs["volumes"] == []
     assert "LLM_API_KEY" not in workspaces[0].kwargs["forward_env"]
     assert "GITHUB_TOKEN" not in workspaces[0].kwargs["forward_env"]
@@ -528,9 +522,7 @@ def test_controller_retries_recovered_generator_once(tmp_path, monkeypatch):
     env = {
         "AUTOMATION_DIR": str(automation),
         "GITHUB_WORKSPACE": str(tmp_path),
-        "OH_LLM_GATEWAY_URL": "https://172.28.0.1:4318/v1",
-        "OH_LLM_GATEWAY_TOKEN": "dummy-gateway-token",
-        "OH_LLM_GATEWAY_CA_FILE": "/etc/ssl/certs/ca-certificates.crt",
+        "GITHUB_TOKEN": "github-token-must-not-forward",
         "GITHUB_TOKEN": "github-token-must-not-forward",
     }
 

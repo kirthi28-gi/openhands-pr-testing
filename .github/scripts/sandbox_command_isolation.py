@@ -20,7 +20,7 @@ RUNNER_USER = "openhands"
 RUNNER_UID = 10001
 TRUSTED_CONVERSATIONS_PATH = "/var/lib/openhands/conversations"
 TRUSTED_SECRETS_DIR = "/var/lib/openhands/secrets"
-GATEWAY_CA_CONTAINER_PATH = "/workspace/oh-llm-gateway-ca.pem"
+# Gateway CA container path - removed (direct OpenAI API)
 
 
 def _docker_exec(container_id: str, command: str, *, user: str = "root", timeout: int = 120) -> subprocess.CompletedProcess:

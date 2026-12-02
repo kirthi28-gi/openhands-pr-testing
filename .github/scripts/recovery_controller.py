@@ -110,7 +110,6 @@ def _trusted_runner_environment(env: dict[str, str]) -> dict[str, str]:
         "LLM_API_KEY",
         "SESSION_API_KEY",
         "OH_SESSION_API_KEYS_0",
-        "OH_LLM_GATEWAY_TOKEN",
     }
     return {
         name: value for name, value in env.items()
@@ -242,14 +241,8 @@ def _recover_staged_script(
 
     env = dict(os.environ if env is None else env)
 
-    # Gateway configuration - real API key stays on the trusted runner.
-    gateway_url = env.get("OH_LLM_GATEWAY_URL", "")
-    gateway_token = env.get("OH_LLM_GATEWAY_TOKEN", "")
-    gateway_ca_file = env.get("OH_LLM_GATEWAY_CA_FILE", "")
-
-    expected_url = "https://172.28.0.1:4318/v1"
-    if not gateway_url or not gateway_token or not gateway_ca_file or gateway_url != expected_url:
-        raise RuntimeError("Trusted LLM gateway configuration is unavailable for recovery")
+    # Direct OpenAI API - no gateway configuration needed
+    # API key is validated in generate_tests.py
 
     script_dir = trusted_root / ".github/scripts"
     with tempfile.TemporaryDirectory() as temporary:

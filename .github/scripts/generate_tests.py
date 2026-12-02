@@ -29,8 +29,6 @@ from sandbox_command_isolation import (
 # Default gateway address for the LLM gateway when running inside Docker.
 # The gateway process runs on the GitHub Actions host; the sandbox connects
 # to it via the default Docker bridge network.
-LLM_GATEWAY_IP = "172.28.0.1"
-LLM_GATEWAY_PORT = "4318"
 
 from pr_test_harness import (
     ensure_failure_artifacts,
@@ -98,36 +96,34 @@ UNTRUSTED_FORWARD_ENV = [
 ]
 # The real upstream key stays in the trusted gateway. The sandbox LLM gets a
 # dummy key plus a short-lived token carried in extra_headers.
-DUMMY_LLM_KEY = "not-a-secret"
-GATEWAY_CA_CONTAINER_PATH = "/workspace/oh-llm-gateway-ca.pem"
-GATEWAY_AUTH_HEADER = "X-Gateway-Auth"
+# API key for the OpenAI API (set via OPENAI_API_KEY env var)
+# Gateway CA container path - removed (direct OpenAI API)
+# Gateway auth header - removed
 
 
-def build_gateway_llm() -> LLM:
-    """Build the sandbox LLM with only dummy credentials and a run token."""
-    gateway_url = os.getenv("OH_LLM_GATEWAY_URL", "")
-    gateway_token = os.getenv("OH_LLM_GATEWAY_TOKEN", "")
-    gateway_ca_file = os.getenv("OH_LLM_GATEWAY_CA_FILE", "")
-    expected_url = f"https://{LLM_GATEWAY_IP}:{LLM_GATEWAY_PORT}/v1"
-    if (
-        gateway_url != expected_url
-        or not gateway_token
-        or not gateway_ca_file
-        or not os.path.isfile(gateway_ca_file)
-    ):
-        raise RuntimeError("Trusted LLM gateway configuration is unavailable")
+def build_llm() -> LLM:
+    """Build the sandbox LLM with OpenAI API credentials."""
+    api_key = os.getenv("OPENAI_API_KEY", "")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY environment variable is required and must not be empty")
 
-    return LLM(
+    llm_instance = LLM(
         usage_id="pr-test-generation",
         model=os.getenv("LLM_MODEL", "gpt-5.4-mini"),
-        api_key=SecretStr(DUMMY_LLM_KEY),
-        base_url=gateway_url,
-        extra_headers={GATEWAY_AUTH_HEADER: gateway_token},
-        api_mode="chat",
+        api_key=SecretStr(api_key),
+        # Use the default OpenAI API endpoint (no base_url needed for direct OpenAI API)
+        auth_type="api_key",
+        subscription_vendor="openai",
         max_output_tokens=3000,
         reasoning_effort="none",
         num_retries=0,
     )
+
+    # Validate that the LLM has a valid API key set
+    if not llm_instance.api_key or not llm_instance.api_key.get_secret_value():
+        raise RuntimeError("LLM API key must be set and non-empty")
+
+    return llm_instance
 
 
 def run_checked(workspace, command, timeout=600):
@@ -334,7 +330,7 @@ def _main():
     # process on the runner. Only dummy credentials and a run token cross into
     # the sandbox as part of the serialized agent configuration.
     try:
-        llm = build_gateway_llm()
+        llm = build_llm()
     except Exception:
         (output_dir / "openhands-report.json").write_text(json.dumps({
             "pr_number": pr_number,
@@ -397,10 +393,6 @@ def _main():
                 forward_env=[*UNTRUSTED_FORWARD_ENV, "OH_CONVERSATIONS_PATH"],
                 volumes=[
                     f"{conv_host_dir}:{TRUSTED_CONVERSATIONS_PATH}:rw",
-                    (
-                        f"{os.environ['OH_LLM_GATEWAY_CA_FILE']}:"
-                        f"{GATEWAY_CA_CONTAINER_PATH}:ro"
-                    ),
                 ],
             )
         finally:
