@@ -46,7 +46,7 @@ jobs:
         env:
           TARGET_REPO: ${{ inputs.target_repository }}
         run: |
-          if ! echo "$TARGET_REPO" | grep -qE '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+          if ! echo "$TARGET_REPO" | grep -qE '^[-A-Za-z0-9_.]+/[-A-Za-z0-9_.]+$'; then
             echo "::error ::target_repository must be in owner/repository format (e.g., openhands/openhands-pr-testing)"
             exit 1
           fi
