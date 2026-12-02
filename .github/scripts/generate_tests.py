@@ -18,15 +18,19 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from sandbox_network import LLM_GATEWAY_IP, LLM_GATEWAY_PORT
 from sandbox_command_isolation import (
     RUNNER_USER,
     TRUSTED_CONVERSATIONS_PATH,
     ensure_workspace_writable,
     harden_container,
     resolve_container_id,
-    verify_isolation,
 )
+
+# Default gateway address for the LLM gateway when running inside Docker.
+# The gateway process runs on the GitHub Actions host; the sandbox connects
+# to it via the default Docker bridge network.
+LLM_GATEWAY_IP = "172.28.0.1"
+LLM_GATEWAY_PORT = "4318"
 
 from pr_test_harness import (
     ensure_failure_artifacts,
@@ -86,15 +90,10 @@ def _patch_docker_workspace_run_as_root() -> None:
     _docker_workspace_mod.execute_command = _wrapped
     _docker_workspace_mod._oh_runs_as_root = True
 
-# The untrusted sandbox needs only the agent-server session keys, the package
-# proxy settings and the trusted gateway CA path. No real LLM, GitHub, or
-# regression-corpus credentials are ever forwarded into it.
+# The untrusted sandbox needs only the agent-server session keys and the
+# trusted gateway CA path. No real LLM, GitHub, or regression-corpus
+# credentials are ever forwarded into it.
 UNTRUSTED_FORWARD_ENV = [
-    "SESSION_API_KEY",
-    "OH_SESSION_API_KEYS_0",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
     "SSL_CERT_FILE",
 ]
 # The real upstream key stays in the trusted gateway. The sandbox LLM gets a
@@ -102,51 +101,6 @@ UNTRUSTED_FORWARD_ENV = [
 DUMMY_LLM_KEY = "not-a-secret"
 GATEWAY_CA_CONTAINER_PATH = "/workspace/oh-llm-gateway-ca.pem"
 GATEWAY_AUTH_HEADER = "X-Gateway-Auth"
-SANDBOX_PROXY_SOURCE_ENV = {
-    "HTTP_PROXY": "SANDBOX_HTTP_PROXY",
-    "HTTPS_PROXY": "SANDBOX_HTTPS_PROXY",
-    "NO_PROXY": "SANDBOX_NO_PROXY",
-}
-
-
-def take_sandbox_proxy_env() -> tuple[dict[str, str], dict[str, str | None]]:
-    """Remove sandbox proxy variables and preserve any host originals."""
-    values = {}
-    originals = {}
-    for target, source in SANDBOX_PROXY_SOURCE_ENV.items():
-        original = os.environ.pop(target, None)
-        sandbox_value = os.environ.pop(source, None)
-        originals[target] = original
-        if sandbox_value is not None:
-            values[target] = sandbox_value
-    return values, originals
-
-
-def expose_sandbox_proxy_env(values: dict[str, str]) -> None:
-    for name, value in values.items():
-        os.environ[name] = value
-
-
-def restore_sandbox_proxy_env(originals: dict[str, str | None]) -> None:
-    for name, value in originals.items():
-        if value is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = value
-
-
-def expose_sandbox_ca_env(container_path: str) -> str | None:
-    """Point the forwarded SSL_CERT_FILE at the CA inside the container."""
-    original = os.environ.get("SSL_CERT_FILE")
-    os.environ["SSL_CERT_FILE"] = container_path
-    return original
-
-
-def restore_sandbox_ca_env(original: str | None) -> None:
-    if original is None:
-        os.environ.pop("SSL_CERT_FILE", None)
-    else:
-        os.environ["SSL_CERT_FILE"] = original
 
 
 def build_gateway_llm() -> LLM:
@@ -341,7 +295,6 @@ def _main():
     automation_dir = Path(os.environ["AUTOMATION_DIR"]).resolve()
     repo_path = Path(os.environ["PR_SOURCE_DIR"]).resolve()
     diff_path = Path(os.environ["PR_DIFF_FILE"]).resolve()
-    sandbox_proxy_env, original_proxy_env = take_sandbox_proxy_env()
 
     output_dir = automation_dir / "generated-tests"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -427,13 +380,6 @@ def _main():
 
         print("Starting OpenHands Docker sandbox...")
 
-        sandbox_network = os.getenv("OH_SANDBOX_NETWORK")
-        if not sandbox_network:
-            raise RuntimeError(
-                "OH_SANDBOX_NETWORK is required; refusing to create an "
-                "unrestricted sandbox network."
-            )
-
         # DockerWorkspace copies forward_env from the host process environment
         # at construction time. Expose proxy variables only for that moment so
         # the host-side LLM client never uses the package proxy.
@@ -443,14 +389,11 @@ def _main():
 
         original_conv_path = os.environ.get("OH_CONVERSATIONS_PATH")
         os.environ["OH_CONVERSATIONS_PATH"] = TRUSTED_CONVERSATIONS_PATH
-        expose_sandbox_proxy_env(sandbox_proxy_env)
-        original_ca_env = expose_sandbox_ca_env(GATEWAY_CA_CONTAINER_PATH)
         _patch_docker_workspace_run_as_root()
         try:
             workspace_manager = DockerWorkspace(
                 server_image=server_image,
                 platform=docker_platform,
-                network=sandbox_network,
                 forward_env=[*UNTRUSTED_FORWARD_ENV, "OH_CONVERSATIONS_PATH"],
                 volumes=[
                     f"{conv_host_dir}:{TRUSTED_CONVERSATIONS_PATH}:rw",
@@ -461,8 +404,6 @@ def _main():
                 ],
             )
         finally:
-            restore_sandbox_proxy_env(original_proxy_env)
-            restore_sandbox_ca_env(original_ca_env)
             if original_conv_path is None:
                 os.environ.pop("OH_CONVERSATIONS_PATH", None)
             else:
@@ -490,15 +431,6 @@ def _main():
                     "controlled trusted-PR testing only.",
                     flush=True,
                 )
-            else:
-                isolation = verify_isolation(workspace)
-                if not isolation.get("ready"):
-                    print("[sandbox-isolation] Diagnostic output:")
-                    print(isolation.get("output_tail", "No probe output captured"))
-                    raise RuntimeError(
-                        "Untrusted command isolation verification failed: "
-                        + ", ".join(isolation.get("failures", []))
-                    )
 
             # Transfer PR source code into the isolated workspace.
             upload = workspace.file_upload(

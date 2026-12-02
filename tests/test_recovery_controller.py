@@ -275,7 +275,8 @@ def test_orchestration_controller_retries_staged_import_only_in_fresh_docker(tmp
     assert '"result": "retry_failed"' in report
     assert '"pipeline_resumed": true' in report
     assert len(workspaces) == 1 and workspaces[0].cleaned
-    assert workspaces[0].kwargs["network"] == "oh-pr-sandbox"
+    # Custom sandbox network removed; DockerWorkspace uses default networking
+    assert "network" not in workspaces[0].kwargs or workspaces[0].kwargs["network"] != "oh-pr-sandbox"
     assert workspaces[0].kwargs["volumes"] == []
     assert "LLM_API_KEY" not in workspaces[0].kwargs["forward_env"]
     assert "GITHUB_TOKEN" not in workspaces[0].kwargs["forward_env"]

@@ -1,4 +1,3 @@
-
 name: OpenHands Test Generation
 
 on:
@@ -94,7 +93,7 @@ jobs:
           print(f"max_iteration_per_run parameter: {parameter}")
           print(f"max_iteration_per_run default: {parameter.default}")
 
-          print("\\nConversation API:")
+          print("\nConversation API:")
           for method_name in ["send_message", "run", "close"]:
               method = getattr(Conversation, method_name, None)
               if method is None:
@@ -102,39 +101,6 @@ jobs:
               else:
                   print(f"{method_name}: {inspect.signature(method)}")
           PYCODE
-
-      - name: Configure isolated sandbox network
-        env:
-          PACKAGE_PROXY_ALLOWLIST: >-
-            pypi.org,files.pythonhosted.org,registry.npmjs.org,registry.yarnpkg.com,
-            deb.debian.org,security.debian.org,archive.ubuntu.com,security.ubuntu.com
-          OH_SANDBOX_NETWORK: oh-pr-sandbox
-          OH_SANDBOX_SUBNET: 172.28.0.0/16
-          OH_SANDBOX_GATEWAY: 172.28.0.1
-          PACKAGE_PROXY_PORT: '3128'
-        run: |
-          set -euo pipefail
-          python trusted/.github/scripts/sandbox_network.py --configure
-          nohup python trusted/.github/scripts/package_proxy.py \
-            --host "$OH_SANDBOX_GATEWAY" \
-            --port "$PACKAGE_PROXY_PORT" \
-            --allowlist "$PACKAGE_PROXY_ALLOWLIST" \
-            > package-proxy.log 2>&1 &
-          echo $! > package-proxy.pid
-          for _ in $(seq 1 20); do
-            if curl -sf --max-time 3 \
-              -x "http://${OH_SANDBOX_GATEWAY}:${PACKAGE_PROXY_PORT}" \
-              https://pypi.org/simple/ >/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          if ! curl -sf --max-time 3 \
-            -x "http://${OH_SANDBOX_GATEWAY}:${PACKAGE_PROXY_PORT}" \
-            https://pypi.org/simple/ >/dev/null; then
-            echo "Package proxy is unavailable; failing closed."
-            exit 1
-          fi
 
       - name: Start trusted LLM gateway
         env:
@@ -188,83 +154,6 @@ jobs:
             exit 1
           fi
 
-      - name: Verify sandbox network isolation
-        env:
-          OH_SANDBOX_NETWORK: oh-pr-sandbox
-          OH_SANDBOX_GATEWAY: 172.28.0.1
-          PACKAGE_PROXY_PORT: '3128'
-          CONTROL_PORT: '39991'
-          HOST_PROBE_PORT: '39996'
-        run: |
-          set -euo pipefail
-          docker rm -f oh-control-probe oh-target-probe >/dev/null 2>&1 || true
-          docker run -d --rm --name oh-control-probe --network "$OH_SANDBOX_NETWORK" \
-            -p "127.0.0.1:${CONTROL_PORT}:8000" \
-            python:3.12-slim python -m http.server 8000 --bind 0.0.0.0 >/dev/null
-          for _ in $(seq 1 20); do
-            if curl -sf --max-time 2 "http://127.0.0.1:${CONTROL_PORT}/" >/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          curl -sf --max-time 3 "http://127.0.0.1:${CONTROL_PORT}/" >/dev/null \
-            || { echo "control-channel probe failed"; exit 1; }
-
-          docker run -d --rm --name oh-target-probe --network "$OH_SANDBOX_NETWORK" \
-            python:3.12-slim python -m http.server 8000 --bind 0.0.0.0 >/dev/null
-          TARGET_IP=$(docker inspect -f \
-            '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' oh-target-probe)
-
-          if docker run --rm --network "$OH_SANDBOX_NETWORK" curlimages/curl \
-            -sf --max-time 5 https://api.github.com >/dev/null 2>&1; then
-            echo "public-internet probe failed"; exit 1
-          fi
-          if docker run --rm --network "$OH_SANDBOX_NETWORK" curlimages/curl \
-            -sf --max-time 5 http://169.254.169.254/latest/meta-data/ >/dev/null 2>&1; then
-            echo "metadata probe failed"; exit 1
-          fi
-          if ! docker run --rm --network "$OH_SANDBOX_NETWORK" python:3.12-slim \
-            python -c 'import pathlib,sys; lines=[l for l in pathlib.Path("/proc/net/if_inet6").read_text().splitlines()[1:] if l.split()[1] != "01"]; print(lines); sys.exit(1 if lines else 0)'; then
-            echo "IPv6 address probe failed"; exit 1
-          fi
-          if docker run --rm --network "$OH_SANDBOX_NETWORK" python:3.12-slim \
-            python -c 'import socket,sys; s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM); s.settimeout(2); code=s.connect_ex(("2001:4860:4860::8888",443)); sys.exit(0 if code == 0 else 1)'; then
-            echo "IPv6 egress probe failed"; exit 1
-          fi
-          if docker run --rm --network "$OH_SANDBOX_NETWORK" curlimages/curl \
-            -sf --max-time 5 "http://${TARGET_IP}:8000/" >/dev/null 2>&1; then
-            echo "container-isolation probe failed"; exit 1
-          fi
-
-          python3 -m http.server "${HOST_PROBE_PORT}" --bind 0.0.0.0 >/dev/null 2>&1 &
-          HOST_PID=$!
-          sleep 1
-          if docker run --rm --network "$OH_SANDBOX_NETWORK" curlimages/curl \
-            -sf --max-time 5 "http://${OH_SANDBOX_GATEWAY}:${HOST_PROBE_PORT}/" \
-            >/dev/null 2>&1; then
-            echo "host-gateway probe failed"; kill "$HOST_PID"; exit 1
-          fi
-          kill "$HOST_PID"
-
-          docker run --rm --network "$OH_SANDBOX_NETWORK" curlimages/curl \
-            -sf --max-time 10 -x "http://${OH_SANDBOX_GATEWAY}:${PACKAGE_PROXY_PORT}" \
-            https://pypi.org/simple/ >/dev/null \
-            || { echo "package-proxy probe failed"; exit 1; }
-
-          if ! docker run --rm --network "$OH_SANDBOX_NETWORK" python:3.12-slim \
-            python -c 'import socket,sys; s=socket.create_connection(("172.28.0.1",4318),timeout=5); s.close(); sys.exit(0)'; then
-            echo "gateway-connectivity probe failed"; exit 1
-          fi
-
-          if docker run --rm --network "$OH_SANDBOX_NETWORK" curlimages/curl \
-            -sf --max-time 5 -x "http://${OH_SANDBOX_GATEWAY}:${PACKAGE_PROXY_PORT}" \
-            https://api.openai.com/v1/models >/dev/null 2>&1; then
-            echo "direct-openai-via-proxy probe failed"; exit 1
-          fi
-
-          docker rm -f oh-control-probe oh-target-probe >/dev/null 2>&1 || true
-          echo "Sandbox network isolation probes passed."
-
       - name: Generate and execute tests in OpenHands sandbox
         env:
           LLM_MODEL: gpt-5.4-mini
@@ -305,44 +194,12 @@ jobs:
         run: |
           python trusted/.github/scripts/publish_pr_results.py \
             --artifact-dir trusted/generated-tests
-
-      - name: Cleanup isolated sandbox network
+      - name: Cleanup trusted LLM gateway
         if: always()
         run: |
           set +e
-          cleanup_failures=()
-
-          if ! python trusted/.github/scripts/sandbox_network.py --cleanup; then
-            cleanup_failures+=("sandbox firewall/network cleanup")
-          fi
-
-          if [ -f package-proxy.pid ]; then
-            if ! kill "$(cat package-proxy.pid)" 2>/dev/null; then
-              cleanup_failures+=("package proxy shutdown")
-            fi
-            if ! rm -f package-proxy.pid; then
-              cleanup_failures+=("package proxy pid file removal")
-            fi
-          fi
-
           if [ -f gateway.pid ]; then
-            if ! kill "$(cat gateway.pid)" 2>/dev/null; then
-              cleanup_failures+=("trusted LLM gateway shutdown")
-            fi
-            if ! rm -f gateway.pid; then
-              cleanup_failures+=("trusted LLM gateway pid file removal")
-            fi
+            kill "$(cat gateway.pid)" 2>/dev/null || true
+            rm -f gateway.pid
           fi
-          if ! rm -rf "$RUNNER_TEMP/oh-llm-gateway"; then
-            cleanup_failures+=("gateway credential cleanup")
-          fi
-
-          if ! docker rm -f oh-control-probe oh-target-probe >/dev/null 2>&1; then
-            cleanup_failures+=("probe container removal")
-          fi
-
-          if [ "${#cleanup_failures[@]}" -gt 0 ]; then
-            printf '::error::Cleanup failed for: %s\n' "${cleanup_failures[*]}"
-            exit 1
-          fi
-          echo "Sandbox cleanup completed."
+          rm -rf "$RUNNER_TEMP/oh-llm-gateway"

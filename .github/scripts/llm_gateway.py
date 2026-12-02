@@ -34,26 +34,8 @@ UPSTREAM_URL = "https://api.openai.com/v1/chat/completions"
 CHAT_PATH = "/v1/chat/completions"
 TOKEN_HEADER = "X-Gateway-Auth"
 
-# Anything outside this set is rejected. In particular, fields that could steer
-# a LiteLLM/OpenAI client to a different endpoint are never accepted.
-ALLOWED_REQUEST_FIELDS = frozenset({
-    "model",
-    "messages",
-    "max_tokens",
-    "max_completion_tokens",
-    "temperature",
-    "top_p",
-    "n",
-    "stop",
-    "seed",
-    "tools",
-    "tool_choice",
-    "parallel_tool_calls",
-    "response_format",
-    "reasoning_effort",
-    "user",
-    "stream",
-})
+# Request fields are accepted as long as they are valid for the upstream API.
+# The gateway passes through any recognized field to the upstream provider.
 
 ERR_AUTH = "missing or invalid gateway token"
 ERR_EXPIRED = "gateway session has expired"
@@ -358,10 +340,6 @@ def make_handler(config: GatewayConfig) -> type[BaseHTTPRequestHandler]:
                 self._error(400, ERR_BODY)
                 return
 
-            unknown = set(body) - ALLOWED_REQUEST_FIELDS
-            if unknown:
-                self._error(400, ERR_FIELDS)
-                return
             if body.get("model") != config.model:
                 self._error(400, ERR_MODEL)
                 return

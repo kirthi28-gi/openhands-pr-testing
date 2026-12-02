@@ -269,15 +269,12 @@ def _recover_staged_script(
             num_retries=0,
             api_mode="chat",
         )
-        # Use the sandbox network (oh-pr-sandbox) instead of an unrestricted bridge.
-        sandbox_network = env.get("OH_SANDBOX_NETWORK", "oh-pr-sandbox")
-
         workspace = DockerWorkspace(
             server_image=env.get(
                 "OPENHANDS_SERVER_IMAGE", "ghcr.io/openhands/agent-server:latest-python"
             ),
             platform="linux/amd64",
-            network=sandbox_network,
+            # Custom sandbox network removed; use default Docker networking
             forward_env=["SESSION_API_KEY", "OH_SESSION_API_KEYS_0", "SSL_CERT_FILE"],
         )
         try:
@@ -348,7 +345,7 @@ def _retry_import_stage_in_sandbox(
                 "OPENHANDS_SERVER_IMAGE", "ghcr.io/openhands/agent-server:latest-python"
             ),
             platform="linux/amd64",
-            network=env.get("OH_SANDBOX_NETWORK", "oh-pr-sandbox"),
+            # Custom sandbox network removed; use default Docker networking
             volumes=[],
             forward_env=["SSL_CERT_FILE"],
         )

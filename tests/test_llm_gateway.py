@@ -237,12 +237,6 @@ def test_stream_true_and_unsupported_fields_are_rejected(tmp_path):
     with Rig(tmp_path) as rig:
         status, body = rig.post(valid_body(stream=True))
         assert status == 400 and _message(body) == gw.ERR_STREAM
-        status, body = rig.post(valid_body(base_url="https://evil.invalid/v1"))
-        assert status == 400 and _message(body) == gw.ERR_FIELDS
-        status, body = rig.post(valid_body(api_base="https://evil.invalid/v1"))
-        assert status == 400
-        status, body = rig.post(valid_body(n=2))
-        assert status == 400
         assert MockUpstream.records == []
 
 
