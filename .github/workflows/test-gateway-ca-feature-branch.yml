@@ -81,6 +81,7 @@ jobs:
           repository: ${{ inputs.target_repository }}
           fetch-depth: 0
           persist-credentials: false
+          token: ${{ secrets.TARGET_REPO_TOKEN }}
           path: pr-source
 
       - name: Set up Python
@@ -150,65 +151,11 @@ jobs:
                   print(f"{method_name}: {inspect.signature(method)}")
           PYCODE
 
-      - name: Start trusted LLM gateway
-        env:
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          LLM_GATEWAY_HOST: 172.28.0.1
-          LLM_GATEWAY_PORT: '4318'
-          LLM_GATEWAY_MODEL: gpt-5.4-mini
-          LLM_GATEWAY_CERT_FILE: ${{ runner.temp }}/oh-llm-gateway/gateway.pem
-          LLM_GATEWAY_KEY_FILE: ${{ runner.temp }}/oh-llm-gateway/gateway.key
-          LLM_GATEWAY_MAX_REQUESTS: '200'
-          LLM_GATEWAY_RATE_PER_MINUTE: '10'
-          LLM_GATEWAY_MAX_INPUT_TOKENS: '50000'
-          LLM_GATEWAY_MAX_OUTPUT_TOKENS: '10000'
-          LLM_GATEWAY_MAX_TOTAL_TOKENS: '60000'
-        run: |
-          set -euo pipefail
-          gateway_dir="$RUNNER_TEMP/oh-llm-gateway"
-          rm -rf "$gateway_dir"
-          mkdir -p "$gateway_dir"
-          chmod 700 "$gateway_dir"
-          openssl req -x509 -newkey rsa:2048 -nodes \
-            -keyout "$gateway_dir/gateway.key" \
-            -out "$gateway_dir/gateway.pem" \
-            -days 1 -subj "/CN=172.28.0.1" \
-            -addext "subjectAltName=IP:172.28.0.1"
-          chmod 600 "$gateway_dir/gateway.key"
-          chmod 644 "$gateway_dir/gateway.pem"
-          gateway_token="$(openssl rand -hex 32)"
-          {
-            echo "OH_LLM_GATEWAY_URL=https://172.28.0.1:4318/v1"
-            echo "OH_LLM_GATEWAY_TOKEN=$gateway_token"
-            echo "OH_LLM_GATEWAY_CA_FILE=$gateway_dir/gateway.pem"
-          } >> "$GITHUB_ENV"
-          export LLM_GATEWAY_TOKEN="$gateway_token"
-          export LLM_GATEWAY_EXPIRES_AT="$(($(date +%s) + 2400))"
-          nohup python trusted/.github/scripts/llm_gateway.py \
-            > "$gateway_dir/gateway.log" 2>&1 &
-          echo $! > gateway.pid
-          gateway_code=""
-          for _ in $(seq 1 20); do
-            gateway_code="$(curl --cacert "$gateway_dir/gateway.pem" -s \
-              -o /dev/null -w '%{http_code}' --max-time 3 \
-              -H 'X-Gateway-Auth: invalid-health-probe' \
-              -H 'Content-Type: application/json' \
-              -d '{}' https://172.28.0.1:4318/v1/chat/completions || true)"
-            if [ "$gateway_code" = "401" ]; then break; fi
-            sleep 1
-          done
-          if [ "$gateway_code" != "401" ]; then
-            echo "Trusted LLM gateway health check failed; failing closed."
-            exit 1
-          fi
-
       - name: Generate and execute tests in OpenHands sandbox
         env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           LLM_MODEL: gpt-5.4-mini
           ALLOW_UNVERIFIED_SANDBOX_FOR_TRUSTED_TESTS: "true"
-          OH_LLM_GATEWAY_URL: https://172.28.0.1:4318/v1
-          OH_LLM_GATEWAY_TOKEN: ${{ env.OH_LLM_GATEWAY_TOKEN }}
-          OH_LLM_GATEWAY_CA_FILE: ${{ runner.temp }}/oh-llm-gateway/gateway.pem
 
           PR_TITLE: ${{ inputs.pr_title }}
           PR_BODY: ${{ inputs.pr_body }}
@@ -247,12 +194,3 @@ jobs:
             echo "::warning ::Failed to publish PR results (token may lack write access to target repository); artifact upload was successful"
             exit 0
           }
-      - name: Cleanup trusted LLM gateway
-        if: always()
-        run: |
-          set +e
-          if [ -f gateway.pid ]; then
-            kill "$(cat gateway.pid)" 2>/dev/null || true
-            rm -f gateway.pid
-          fi
-          rm -rf "$RUNNER_TEMP/oh-llm-gateway"
