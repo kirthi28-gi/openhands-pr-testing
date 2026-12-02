@@ -94,7 +94,7 @@ jobs:
           BASE_SHA: ${{ inputs.pr_base_sha }}
           HEAD_SHA: ${{ inputs.pr_head_sha }}
           TARGET_REPO: ${{ inputs.target_repository }}
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
         run: |
           AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH_HEADER" -C pr-source fetch "https://github.com/${TARGET_REPO}.git" "$BASE_SHA"
