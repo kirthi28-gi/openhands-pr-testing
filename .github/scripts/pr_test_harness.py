@@ -1028,7 +1028,11 @@ def generated_tests_manifest_from_archive(archive_path: Path) -> dict:
             if member.issym() or member.islnk():
                 raise ValueError(f"Links are not allowed in generated tests: {member.name}")
             if member.mode & 0o7000:
-                raise ValueError(f"Special permissions are not allowed in generated tests: {member.name}")
+                raise ValueError(
+                    f"Special permissions are not allowed in generated tests: "
+                    f"{member.name}; type={member.type!r}; mode={oct(member.mode)}; "
+                    f"isdir={member.isdir()}; isfile={member.isfile()}"
+                )
             total_size += member.size
             if total_size > 100 * 1024 * 1024:
                 raise ValueError("Generated-test snapshot exceeds 100 MiB uncompressed")

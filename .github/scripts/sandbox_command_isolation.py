@@ -89,6 +89,18 @@ command -v deluser || true
 if getent group sudo >/dev/null 2>&1; then
   deluser openhands sudo >/dev/null 2>&1 || true
 fi
+
+# Verify runner is NOT a member of the sudo group after removal.
+if getent group sudo >/dev/null 2>&1; then
+  RUNNER_GROUPS=$(id -Gn openhands | tr ' ' ',')
+  if echo "$RUNNER_GROUPS" | grep -qw "sudo"; then
+    echo "[hardening-debug] ERROR: Runner is a member of the sudo group"
+    exit 1
+  fi
+  echo "[hardening-debug] Runner is NOT a member of the sudo group"
+else
+  echo "[hardening-debug] No sudo group found, continuing"
+fi
 if [ -f /etc/sudoers.d/openhands ]; then
   rm -f /etc/sudoers.d/openhands
 fi
