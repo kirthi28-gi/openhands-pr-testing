@@ -1,12 +1,13 @@
-"""Tests for OpenHands PR testing sandbox environment (simplified).
+"""Tests for OpenHands PR testing sandbox environment (gateway architecture).
 
-With the custom network isolation removed, these tests verify the
-remaining sandbox environment setup and test generation pipeline.
+The sandbox uses a trusted LLM gateway with certificate-based authentication.
+Session keys are NOT forwarded to the untrusted sandbox.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 from types import SimpleNamespace
 from pathlib import Path
@@ -30,49 +31,60 @@ def test_resolve_container_id_fails_closed_when_missing():
         gt.resolve_container_id(SimpleNamespace())
 
 
-def test_llm_build_uses_direct_openai() -> None:
-    """Verify build_llm uses direct OpenAI API configuration."""
-    import os
-    original_key = os.getenv("OPENAI_API_KEY")
-    try:
-        os.environ["OPENAI_API_KEY"] = "sk-test-key-1234567890abcdef"
-        os.environ["LLM_MODEL"] = "gpt-5.4-mini"
-        llm = gt.build_llm()
-        assert llm.model == "gpt-5.4-mini"
-        assert llm.api_key.get_secret_value() == "sk-test-key-1234567890abcdef"
-    finally:
-        if original_key:
-            os.environ["OPENAI_API_KEY"] = original_key
-        else:
-            os.environ.pop("OPENAI_API_KEY", None)
-
-
-def test_llm_no_api_key_fails() -> None:
-    """build_llm() should fail without OPENAI_API_KEY."""
+def test_llm_build_uses_gateway() -> None:
+    """Verify build_gateway_llm uses the trusted LLM gateway."""
     import os
     original_key = os.getenv("OPENAI_API_KEY")
     try:
         os.environ.pop("OPENAI_API_KEY", None)
-        try:
-            gt.build_llm()
-            assert False, "Should have raised RuntimeError"
-        except RuntimeError as e:
-            assert "OPENAI_API_KEY environment variable is required" in str(e)
+        # Use dummy gateway credentials
+        os.environ["OH_LLM_GATEWAY_URL"] = "https://172.28.0.1:4318/v1"
+        os.environ["OH_LLM_GATEWAY_TOKEN"] = "dummy-token"
+        os.environ["OH_LLM_GATEWAY_CA_FILE"] = "/tmp/test-ca.pem"
+        # Create a dummy CA file for the test
+        import pathlib
+        pathlib.Path("/tmp/test-ca.pem").write_text("")
+        llm = gt.build_gateway_llm()
+        assert llm.model == "gpt-5.4-mini"
+        # Gateway LLM uses dummy key, not real OPENAI_API_KEY
+        assert llm.api_key.get_secret_value() == "not-a-secret"
     finally:
         if original_key:
             os.environ["OPENAI_API_KEY"] = original_key
         else:
             os.environ.pop("OPENAI_API_KEY", None)
+        # Clean up
+        os.environ.pop("OH_LLM_GATEWAY_URL", None)
+        os.environ.pop("OH_LLM_GATEWAY_TOKEN", None)
+        os.environ.pop("OH_LLM_GATEWAY_CA_FILE", None)
 
 
-def test_untrusted_forward_env_no_credentials():
+def test_llm_no_gateway_config_fails() -> None:
+    """build_gateway_llm() should fail without proper gateway configuration."""
+    import os
+    original_llm_gateway_url = os.getenv("OH_LLM_GATEWAY_URL")
+    try:
+        os.environ.pop("OH_LLM_GATEWAY_URL", None)
+        os.environ.pop("OH_LLM_GATEWAY_TOKEN", None)
+        os.environ.pop("OH_LLM_GATEWAY_CA_FILE", None)
+        try:
+            gt.build_gateway_llm()
+            assert False, "Should have raised RuntimeError"
+        except RuntimeError as e:
+            assert "Trusted LLM gateway configuration is unavailable" in str(e)
+    finally:
+        if original_llm_gateway_url:
+            os.environ["OH_LLM_GATEWAY_URL"] = original_llm_gateway_url
+
+
+def test_untrusted_forward_env_no_credentials() -> None:
     """Verify that UNTRUSTED_FORWARD_ENV does not contain real credentials."""
     assert "LLM_API_KEY" not in gt.UNTRUSTED_FORWARD_ENV
     assert "OPENAI_API_KEY" not in gt.UNTRUSTED_FORWARD_ENV
     assert "SSL_CERT_FILE" in gt.UNTRUSTED_FORWARD_ENV
 
 
-def test_untrusted_forward_env_contains_session_keys():
-    """Session keys are no longer automatically forwarded."""
+def test_untrusted_forward_env_no_session_keys() -> None:
+    """Session keys are NOT forwarded to the untrusted sandbox."""
     assert "SESSION_API_KEY" not in gt.UNTRUSTED_FORWARD_ENV
     assert "OH_SESSION_API_KEYS_0" not in gt.UNTRUSTED_FORWARD_ENV

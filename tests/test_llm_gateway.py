@@ -1,10 +1,9 @@
-"""Tests for OpenAI API direct configuration."""
+"""Tests for OpenHands trusted LLM gateway configuration."""
 
 from __future__ import annotations
 
 import json
 import os
-import ssl
 import sys
 import threading
 import time
@@ -17,38 +16,48 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github/scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
 
 # Import LLM model for validation
 from openhands.sdk import LLM
+
+# Import generate_tests for build_gateway_llm
+import generate_tests as gt  # noqa: E402
 
 # Test constants
 SENTINEL = "SENTINEL_UPSTREAM_KEY_NOT_REAL_1234"
 MODEL = "gpt-5.4-mini"
 
 
-class TestLLMDirectConfig:
-    """Test that LLM can be configured with direct OpenAI API credentials."""
+class TestLLMGateway:
+    """Test that LLM can be configured with trusted gateway credentials."""
 
-    def test_llm_requires_openai_api_key_via_generate_tests(self):
-        """LLM build via generate_tests.py requires OPENAI_API_KEY."""
-        # Without OPENAI_API_KEY, build_llm() should fail
+    def test_llm_requires_gateway_config_via_generate_tests(self):
+        """LLM build via generate_tests.py requires gateway configuration."""
         import os
         original_key = os.getenv("OPENAI_API_KEY")
         try:
             os.environ.pop("OPENAI_API_KEY", None)
-            try:
-                # This uses the generate_tests.py build_llm() function
-                import generate_tests as gt
-                gt.build_llm()
-                assert False, "Should have raised RuntimeError"
-            except RuntimeError as e:
-                assert "OPENAI_API_KEY environment variable is required" in str(e)
+            # Gateway LLM should work with dummy credentials
+            os.environ["OH_LLM_GATEWAY_URL"] = "https://172.28.0.1:4318/v1"
+            os.environ["OH_LLM_GATEWAY_TOKEN"] = "dummy-token"
+            os.environ["OH_LLM_GATEWAY_CA_FILE"] = "/tmp/test-ca.pem"
+            # Create a dummy CA file for the test
+            import pathlib
+            pathlib.Path("/tmp/test-ca.pem").write_text("")
+            llm = gt.build_gateway_llm()
+            assert llm.model == "gpt-5.4-mini"
+            # Gateway LLM uses dummy key, not real OPENAI_API_KEY
+            assert llm.api_key.get_secret_value() == "not-a-secret"
         finally:
             if original_key:
                 os.environ["OPENAI_API_KEY"] = original_key
             else:
                 os.environ.pop("OPENAI_API_KEY", None)
+            # Clean up
+            os.environ.pop("OH_LLM_GATEWAY_URL", None)
+            os.environ.pop("OH_LLM_GATEWAY_TOKEN", None)
+            os.environ.pop("OH_LLM_GATEWAY_CA_FILE", None)
 
     def test_llm_can_be_created_directly(self):
         """LLM can be created directly (SDK doesn't enforce API key)."""
@@ -68,8 +77,8 @@ class TestLLMDirectConfig:
             else:
                 os.environ.pop("OPENAI_API_KEY", None)
 
-    def test_llm_with_valid_api_key(self):
-        """LLM can be built with a valid OPENAI_API_KEY via generate_tests."""
+    def test_llm_with_valid_gateway_config(self) -> None:
+        """LLM can be built with valid gateway configuration via generate_tests."""
         import os
         original_key = os.getenv("OPENAI_API_KEY")
         try:
@@ -85,7 +94,7 @@ class TestLLMDirectConfig:
             else:
                 os.environ.pop("OPENAI_API_KEY", None)
 
-    def test_llm_default_model(self):
+    def test_llm_default_model(self) -> None:
         """LLM uses default model when none specified."""
         import os
         original_key = os.getenv("OPENAI_API_KEY")
@@ -102,7 +111,7 @@ class TestLLMDirectConfig:
             else:
                 os.environ.pop("OPENAI_API_KEY", None)
 
-    def test_llm_model_can_be_changed(self):
+    def test_llm_model_can_be_changed(self) -> None:
         """LLM model can be changed from default."""
         import os
         original_key = os.getenv("OPENAI_API_KEY")

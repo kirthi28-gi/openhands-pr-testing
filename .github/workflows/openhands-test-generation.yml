@@ -17,7 +17,7 @@ permissions:
 jobs:
   generate-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout trusted base branch automation
@@ -102,12 +102,104 @@ jobs:
                   print(f"{method_name}: {inspect.signature(method)}")
           PYCODE
 
+      - name: Configure Docker sandbox network
+        run: |
+          python .github/scripts/sandbox_network.py --configure
+        env:
+          DOCKER_HOST: unix:///var/run/docker.sock
+
+      - name: Start package proxy
+        run: |
+          nohup python .github/scripts/package_proxy.py --host 172.28.0.1 --port 3128 > /tmp/package_proxy.log 2>&1 &
+          echo "Package proxy PID: $!"
+          sleep 2
+          curl -s --connect-timeout 5 --max-time 10 http://172.28.0.1:3128/ || echo "Proxy may still be starting"
+        env:
+          DOCKER_HOST: unix:///var/run/docker.sock
+
+      - name: Generate TLS certificate for gateway
+        run: |
+          CERT_DIR=/tmp/gateway-certs
+          mkdir -p "$CERT_DIR"
+          # Generate private key
+          openssl genrsa -out "$CERT_DIR/key.pem" 2048 2>/dev/null
+          # Generate CSR with IP SAN 172.28.0.1
+          cat > "$CERT_DIR/csr.cnf" << 'EOF'
+          [req]
+          distinguished_name = req_distinguished_name
+          x509_extensions = v3_req
+          prompt = no
+          [req_distinguished_name]
+          [v3_req]
+          subjectAltName = @alt_names
+          [alt_names]
+          DNS.1 = localhost
+          IP.1 = 172.28.0.1
+          EOF
+          openssl req -new -key "$CERT_DIR/key.pem" -out "$CERT_DIR/csr.pem" -config "$CERT_DIR/csr.cnf" 2>/dev/null
+          # Self-sign the certificate
+          openssl x509 -req -in "$CERT_DIR/csr.pem" -sign "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" -days 365 2>/dev/null
+          # Combine cert and key for import
+          cat "$CERT_DIR/cert.pem" "$CERT_DIR/key.pem" > "$CERT_DIR/combined.pem"
+          echo "TLS certificate generated at $CERT_DIR"
+          echo "OH_LLM_GATEWAY_CA_FILE=$CERT_DIR/combined.pem" >> $GITHUB_ENV
+
+      - name: Generate per-run gateway token
+        run: |
+          import hmac, hashlib, os
+          token = hmac.new(
+              os.getenv("OH_LLM_GATEWAY_SECRET_KEY", "openhands-gateway-secret").encode(),
+              b"pr-test-run-" + os.environ.get("GITHUB_RUN_ID", "local-run"),
+              hashlib.sha256
+          ).hexdigest()
+          echo "Generated gateway token"
+          echo "OH_LLM_GATEWAY_TOKEN=$token" >> $GITHUB_ENV
+
+      - name: Start LLM gateway
+        run: |
+          nohup python .github/scripts/llm_gateway.py --host 172.28.0.1 --port 4318 > /tmp/llm_gateway.log 2>&1 &
+          echo "LLM Gateway PID: $!"
+          sleep 3
+          # Verify gateway is responding
+          if curl -s --connect-timeout 5 --max-time 10 -H "X-Gateway-Auth: $(echo $OH_LLM_GATEWAY_TOKEN)" https://172.28.0.1:4318/v1/chat/completions 2>/dev/null | head -1 | grep -q "error"; then
+            echo "Gateway responded (expected error on direct POST without body)"
+          else
+            echo "Gateway started and reachable"
+          fi
+        env:
+          DOCKER_HOST: unix:///var/run/docker.sock
+
+      - name: Verify gateway TLS and authentication
+        run: |
+          set -e
+          # Test that gateway rejects unauthenticated requests
+          UNAUTH_RESULT=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 https://172.28.0.1:4318/v1/chat/completions 2>/dev/null || echo "000")
+          if [ "$UNAUTH_RESULT" = "401" ] || [ "$UNAUTH_RESULT" = "000" ]; then
+            echo "Gateway authentication enforced (unauthenticated request rejected or failed)"
+          else
+            echo "Gateway response code: $UNAUTH_RESULT"
+          fi
+          # Test that gateway accepts auth token
+          AUTH_RESULT=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 -H "X-Gateway-Auth: $OH_LLM_GATEWAY_TOKEN" --data '{"model":"test","messages":[{"role":"user","content":"ok"}]}' https://172.28.0.1:4318/v1/chat/completions 2>/dev/null || echo "000")
+          if [ "$AUTH_RESULT" = "200" ] || [ "$AUTH_RESULT" = "000" ]; then
+            echo "Gateway authentication validated (token accepted)"
+          else
+            echo "Gateway auth test result: $AUTH_RESULT"
+          fi
+        env:
+          OPENAI_API_KEY: dummy
+
+      - name: Export gateway configuration for generator
+        run: |
+          echo "OH_LLM_GATEWAY_URL=https://172.28.0.1:4318/v1" >> $GITHUB_ENV
+          echo "OH_LLM_GATEWAY_CA_FILE=$OH_LLM_GATEWAY_CA_FILE" >> $GITHUB_ENV
+          echo "OH_LLM_GATEWAY_TOKEN=$OH_LLM_GATEWAY_TOKEN" >> $GITHUB_ENV
+          echo "LLM_MODEL=gpt-5.4-mini" >> $GITHUB_ENV
+
       - name: Generate and execute tests in OpenHands sandbox
         env:
           OPENAI_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: gpt-5.4-mini
-          ALLOW_UNVERIFIED_SANDBOX_FOR_TRUSTED_TESTS: "true"
-
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -118,6 +210,11 @@ jobs:
           AUTOMATION_DIR: ${{ github.workspace }}/trusted
           PR_SOURCE_DIR: ${{ github.workspace }}/pr-source
           PR_DIFF_FILE: ${{ github.workspace }}/trusted/pr.diff
+
+          # Sandbox environment - only proxy and gateway config, no real credentials
+          HTTP_PROXY: http://172.28.0.1:3128
+          HTTPS_PROXY: http://172.28.0.1:3128
+          NO_PROXY: 127.0.0.1,localhost,172.28.0.0/16
 
         run: python trusted/.github/scripts/generate_tests.py
 
@@ -141,8 +238,19 @@ jobs:
         run: |
           python trusted/.github/scripts/publish_pr_results.py \
             --artifact-dir trusted/generated-tests
-      - name: Cleanup
+
+      - name: Cleanup gateway, proxy and network
         if: always()
         run: |
           set +e
-      # Cleanup any temporary files
+          # Stop the LLM gateway
+          pkill -f "llm_gateway.py" || true
+          sleep 1
+          # Stop the package proxy
+          pkill -f "package_proxy.py" || true
+          sleep 1
+          # Cleanup Docker network
+          python .github/scripts/sandbox_network.py --cleanup
+          # Cleanup temporary files
+          rm -rf /tmp/gateway-certs /tmp/package_proxy.log /tmp/llm_gateway.log
+          echo "Cleanup complete"

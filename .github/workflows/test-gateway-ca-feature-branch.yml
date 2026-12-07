@@ -155,8 +155,6 @@ jobs:
         env:
           OPENAI_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: gpt-5.4-mini
-          ALLOW_UNVERIFIED_SANDBOX_FOR_TRUSTED_TESTS: "true"
-
           PR_TITLE: ${{ inputs.pr_title }}
           PR_BODY: ${{ inputs.pr_body }}
           PR_NUMBER: ${{ inputs.pr_number }}

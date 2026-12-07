@@ -475,9 +475,15 @@ def validate_test_command(command: str, repository_root: Path) -> str:
     python_manifests = list(root.glob("requirements*.txt")) + [
         path for path in (root / "setup.cfg", root / "tox.ini") if path.is_file()
     ]
-    python_configured = python_sources or bool(python_manifests) or "pytest" in pyproject_text.lower()
+    # Note: we do not require pre-existing pytest configuration.
+    # The sandbox will install pytest if needed and execute tests using the sandbox.
+    # This function only validates the command is safe and matches a known runner.
     if _python_runner(tokens):
-        if not python_configured or not (python_tests or "pytest" in pyproject_text.lower() or any("pytest" in path.read_text(errors="ignore").lower() for path in python_manifests)):
+        # Validate repository evidence for Python execution (sources, tests dir, config files).
+        # Pytest availability is handled by the sandbox; this check only ensures the repo
+        # has Python sources or test infrastructure relevant to the command.
+        has_python_evidence = python_sources or python_tests or bool(python_manifests)
+        if not has_python_evidence:
             raise ValueError("Python test runner is not evidenced by this repository's source, tests, or configuration")
         return shlex.join(tokens)
 

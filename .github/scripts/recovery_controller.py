@@ -110,6 +110,7 @@ def _trusted_runner_environment(env: dict[str, str]) -> dict[str, str]:
         "LLM_API_KEY",
         "SESSION_API_KEY",
         "OH_SESSION_API_KEYS_0",
+        "OH_LLM_GATEWAY_TOKEN",
     }
     return {
         name: value for name, value in env.items()
@@ -241,8 +242,14 @@ def _recover_staged_script(
 
     env = dict(os.environ if env is None else env)
 
-    # Direct OpenAI API - no gateway configuration needed
-    # API key is validated in generate_tests.py
+    # Gateway configuration - real API key stays on the trusted runner.
+    gateway_url = env.get("OH_LLM_GATEWAY_URL", "")
+    gateway_token = env.get("OH_LLM_GATEWAY_TOKEN", "")
+    gateway_ca_file = env.get("OH_LLM_GATEWAY_CA_FILE", "")
+
+    expected_url = "https://172.28.0.1:4318/v1"
+    if not gateway_url or not gateway_token or not gateway_ca_file or gateway_url != expected_url:
+        raise RuntimeError("Trusted LLM gateway configuration is unavailable for recovery")
 
     script_dir = trusted_root / ".github/scripts"
     with tempfile.TemporaryDirectory() as temporary:
@@ -262,12 +269,15 @@ def _recover_staged_script(
             num_retries=0,
             api_mode="chat",
         )
+        # Use the sandbox network (oh-pr-sandbox) instead of an unrestricted bridge.
+        sandbox_network = env.get("OH_SANDBOX_NETWORK", "oh-pr-sandbox")
+
         workspace = DockerWorkspace(
             server_image=env.get(
                 "OPENHANDS_SERVER_IMAGE", "ghcr.io/openhands/agent-server:latest-python"
             ),
             platform="linux/amd64",
-            # Custom sandbox network removed; use default Docker networking
+            network=sandbox_network,
             forward_env=["SESSION_API_KEY", "OH_SESSION_API_KEYS_0", "SSL_CERT_FILE"],
         )
         try:
@@ -338,7 +348,7 @@ def _retry_import_stage_in_sandbox(
                 "OPENHANDS_SERVER_IMAGE", "ghcr.io/openhands/agent-server:latest-python"
             ),
             platform="linux/amd64",
-            # Custom sandbox network removed; use default Docker networking
+            network=env.get("OH_SANDBOX_NETWORK", "oh-pr-sandbox"),
             volumes=[],
             forward_env=["SSL_CERT_FILE"],
         )
