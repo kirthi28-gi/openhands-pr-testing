@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tarfile
 import traceback
+import secrets
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,6 +49,14 @@ from pr_test_harness import (
 
 from pydantic import SecretStr
 
+# Generate a cryptographically secure per-run session key for the agent-server.
+# This credential is only forwarded to the agent-server Docker container via
+# DockerWorkspace.forward_env; the openhands runner (UID 10001) is denied
+# access via RUNNER_ENV_DENYLIST in sandbox_command_isolation.py, so it never
+# reaches untrusted PR code or the sandbox execution environment.
+SESSION_API_KEY = secrets.token_hex(32)
+os.environ["SESSION_API_KEY"] = SESSION_API_KEY
+os.environ["OH_SESSION_API_KEYS_0"] = SESSION_API_KEY
 from openhands.sdk import LLM, Conversation
 from openhands.sdk.tool import Tool
 from openhands.tools.preset.default import get_default_agent
@@ -86,17 +95,22 @@ def _patch_docker_workspace_run_as_root() -> None:
     _docker_workspace_mod.execute_command = _wrapped
     _docker_workspace_mod._oh_runs_as_root = True
 
-# The untrusted sandbox needs only the agent-server session keys, the package
-# proxy settings and the trusted gateway CA path. No real LLM, GitHub, or
-# regression-corpus credentials are ever forwarded into it.
+# The untrusted sandbox needs only the package proxy settings and the trusted
+# gateway CA path. No real LLM, GitHub, or regression-corpus credentials are
+# ever forwarded into it.
+# Session keys are generated per-run and forwarded only to the agent-server
+# container via DockerWorkspace forward_env; the openhands runner is denied
+# access via RUNNER_ENV_DENYLIST in sandbox_command_isolation.py.
 UNTRUSTED_FORWARD_ENV = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",
     "SSL_CERT_FILE",
 ]
-# The real upstream key stays in the trusted gateway. The sandbox LLM gets a
-# dummy key plus a short-lived token carried in extra_headers.
+# Per-run session credential for the agent-server. Generated afresh each
+# workflow execution; never exposed to untrusted PR code or the sandbox.
+SESSION_API_KEY = os.getenv("SESSION_API_KEY", "")
+OH_SESSION_API_KEYS_0 = os.getenv("OH_SESSION_API_KEYS_0", "")
 DUMMY_LLM_KEY = "not-a-secret"
 GATEWAY_CA_CONTAINER_PATH = "/workspace/oh-llm-gateway-ca.pem"
 GATEWAY_AUTH_HEADER = "X-Gateway-Auth"
@@ -449,7 +463,8 @@ def _main():
                 server_image=server_image,
                 platform=docker_platform,
                 network=sandbox_network,
-                forward_env=[*UNTRUSTED_FORWARD_ENV, "OH_CONVERSATIONS_PATH"],
+                forward_env=[*UNTRUSTED_FORWARD_ENV, "OH_CONVERSATIONS_PATH",
+                             "OH_SESSION_API_KEYS_0"],
                 volumes=[
                     f"{conv_host_dir}:{TRUSTED_CONVERSATIONS_PATH}:rw",
                     (
