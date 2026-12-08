@@ -153,14 +153,21 @@ if [ -f /etc/sudoers ]; then
   fi
 fi
 echo "[hardening-debug] Sudoers configuration is clean"
-
 # Safely find and remove any sudoers files containing 'openhands'.
-# The '|| true' prevents pipefail from treating grep's exit code 1 (no matches)
-# as a pipeline failure; only actual errors (e.g. permission denied) are respected.
-sudoers_to_remove=$(find /etc/sudoers.d -type f -exec grep -l 'openhands' {} + 2>/dev/null || true)
-if [ -n "$sudoers_to_remove" ]; then
-  echo "$sudoers_to_remove" | xargs -r rm -f
+# grep exit code 1 means no matches (expected, not an error); treat as success.
+# grep exit codes greater than 1 or find failures are genuine errors; exit.
+sudoers_found=$(find /etc/sudoers.d -type f -exec grep -l 'openhands' {} + 2>/dev/null)
+sudoers_rc=$?
+if [ "$sudoers_rc" -gt 1 ]; then
+  echo "[hardening-debug] ERROR: Genuine grep/find failure (exit code $sudoers_rc)"
+  exit 1
 fi
+
+# grep_rc == 0: matches found; grep_rc == 1: no matches (OK, continue)
+if [ -n "$sudoers_found" ]; then
+  echo "$sudoers_found" | xargs -r rm -f 2>/dev/null || true
+fi
+
 
 # Verify runner cannot obtain root privileges through sudo.
 echo "[hardening-debug] Testing sudo access for runner..."
