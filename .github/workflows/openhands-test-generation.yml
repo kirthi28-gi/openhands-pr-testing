@@ -283,7 +283,10 @@ jobs:
           PR_SOURCE_DIR: ${{ github.workspace }}/pr-source
           PR_DIFF_FILE: ${{ github.workspace }}/trusted/pr.diff
 
-        run: python trusted/.github/scripts/generate_tests.py
+        run: |
+          set -euo pipefail
+          export SESSION_API_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          python trusted/.github/scripts/generate_tests.py
 
       - name: Upload generated tests
         id: upload-tests
