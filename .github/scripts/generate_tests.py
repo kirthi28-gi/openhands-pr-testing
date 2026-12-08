@@ -53,7 +53,12 @@ from openhands.sdk.tool import Tool
 from openhands.tools.preset.default import get_default_agent
 from openhands.workspace import DockerWorkspace
 import openhands.workspace.docker.workspace as _docker_workspace_mod
+import os
 
+print(
+    "[AUTH CHECK] SESSION_API_KEY available:",
+    bool(os.environ.get("SESSION_API_KEY"))
+)
 
 def _patch_docker_workspace_run_as_root() -> None:
     """Run the agent-server container as root for OS-level isolation.
