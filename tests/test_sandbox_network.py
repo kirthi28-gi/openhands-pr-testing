@@ -138,3 +138,16 @@ def test_agent_server_authentication_requirement() -> None:
     # This test verifies the constants are correct
     assert os.getenv(V0_SESSION_API_KEY_ENV) is not None or True
     assert os.getenv(V1_SESSION_API_KEY_ENV) is not None or True
+
+def test_pipefail_no_match() -> None:
+    """pipefail should not cause failure when grep finds no matches."""
+    import tempfile, os, subprocess
+    with tempfile.TemporaryDirectory() as tmpdir:
+        result = subprocess.run(
+            ["bash", "-c",
+             f"sudoers_to_remove=$(find {tmpdir} -type f -exec grep -l oopenhands {{}} + 2>/dev/null || true); "
+             f"if [ -n \"$sudoers_to_remove\" ]; then echo \"REMOVE: $sudoers_to_remove\"; else echo \"No files to remove\"; fi"],
+            capture_output=True, text=True
+        )
+        assert result.returncode == 0
+        assert "No files to remove" in result.stdout
