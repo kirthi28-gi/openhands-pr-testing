@@ -154,16 +154,19 @@ if [ -f /etc/sudoers ]; then
 fi
 echo "[hardening-debug] Sudoers configuration is clean"
 # Safely find and remove any sudoers files containing 'openhands'.
-# grep exit code 1 means no matches (expected, not an error); treat as success.
-# grep exit codes greater than 1 or find failures are genuine errors; exit.
+# Temporarily disable set -e to capture grep exit code without script exit.
+# grep exit code 0 (matches): remove files; exit code 1 (no matches): OK continue;
+# exit code >1 (error): genuine failure, script exits.
+set +e
 sudoers_found=$(find /etc/sudoers.d -type f -exec grep -l 'openhands' {} + 2>/dev/null)
 sudoers_rc=$?
+set -e
 if [ "$sudoers_rc" -gt 1 ]; then
   echo "[hardening-debug] ERROR: Genuine grep/find failure (exit code $sudoers_rc)"
   exit 1
 fi
 
-# grep_rc == 0: matches found; grep_rc == 1: no matches (OK, continue)
+# grep exit code 0: matches found; grep exit code 1: no matches (OK, continue)
 if [ -n "$sudoers_found" ]; then
   echo "$sudoers_found" | xargs -r rm -f 2>/dev/null || true
 fi
