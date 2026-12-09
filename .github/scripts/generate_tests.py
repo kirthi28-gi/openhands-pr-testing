@@ -256,6 +256,190 @@ def write_fallback_report(output_dir: Path, reason: str) -> Path:
     return path
 
 
+def historical_entry_status(entry: dict) -> str:
+    """Classify one ``regression_test_results`` entry.
+
+    An explicit ``status`` field (``passed`` / ``failed`` / ``error`` /
+    ``skipped``) wins. Entries without one (older reports) fall back to the
+    ``error`` / ``passed`` fields, so an unclassified non-passing entry is
+    never treated as a pass.
+    """
+    status = entry.get("status")
+    if status in ("passed", "failed", "error", "skipped"):
+        return status
+    if entry.get("error"):
+        return "error"
+    if entry.get("passed"):
+        return "passed"
+    return "failed"
+
+
+def validate_regression_source(
+    manifest_path: str,
+) -> tuple[Path | None, str | None]:
+    """Validate approved regression data before running historical tests.
+
+    Returns ``(tests_dir, load_error)``. ``load_error`` is ``None`` only when
+    both the approved test directory and the manifest can be loaded, so a
+    missing directory or a corrupt/unreadable manifest is reported as an
+    execution error instead of silently degrading to SKIPPED.
+    """
+    if not manifest_path:
+        return None, (
+            "REGRESSION_MANIFEST_PATH was not set although approved "
+            "regression tests were expected."
+        )
+    tests_dir = Path(manifest_path).parent
+    if not tests_dir.is_dir():
+        return None, (
+            f"Approved regression test directory not found: {tests_dir}"
+        )
+    try:
+        with open(Path(manifest_path), encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except FileNotFoundError:
+        return None, f"Regression manifest not found: {manifest_path}"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, (
+            f"Corrupt or unreadable regression manifest {manifest_path}: {exc}"
+        )
+    if not isinstance(manifest, dict):
+        return None, (
+            f"Invalid regression manifest {manifest_path}: "
+            "expected a JSON object."
+        )
+    return tests_dir, None
+
+
+def finalize_regression_results(
+    results: list,
+    *,
+    load_error: str | None,
+    regression_status: str,
+) -> list:
+    """Attach the synthetic entry when no historical test produced a result.
+
+    A load/execution error (corrupt manifest, missing approved directory,
+    non-OK status) becomes an ``error`` entry so the job fails. Only
+    genuinely absent approved tests — or an explicit ``SKIPPED`` status —
+    produce a ``skipped`` entry, which never fails the job.
+    """
+    if load_error:
+        results.append(
+            {
+                "test_file": "(approved regression tests)",
+                "error": load_error,
+                "passed": False,
+                "status": "error",
+            }
+        )
+        return results
+    if results:
+        return results
+    if regression_status not in ("", "OK", "SKIPPED"):
+        results.append(
+            {
+                "test_file": "(approved regression tests)",
+                "error": (
+                    "Approved regression tests could not be loaded "
+                    f"({regression_status})"
+                ),
+                "passed": False,
+                "status": "error",
+            }
+        )
+        return results
+    results.append(
+        {
+            "test_file": "(approved regression tests)",
+            "error": (
+                "Approved regression tests not executed "
+                f"({regression_status or 'SKIPPED'})"
+            ),
+            "passed": False,
+            # SKIPPED is deliberately distinct from FAILED: no approved
+            # historical tests must not fail the job.
+            "status": "skipped",
+        }
+    )
+    return results
+
+
+def final_result_label(
+    test_exit_code: int, regression_test_results
+) -> str:
+    """Step-summary result line; a historical failure must never read PASSED."""
+    if test_exit_code != 0:
+        return "FAILED"
+    if any(
+        historical_entry_status(entry) in ("failed", "error")
+        for entry in regression_test_results or []
+        if isinstance(entry, dict)
+    ):
+        return (
+            "FAILED (generated tests passed; "
+            "historical regression tests failed)"
+        )
+    return "PASSED"
+
+
+def historical_failure_error(regression_test_results) -> RuntimeError | None:
+    """Fail the run when an approved historical regression test failed.
+
+    Entries are classified by their ``status`` field:
+
+    - ``skipped``: no approved historical tests were available. Never fails
+      the job; it is reported as SKIPPED, not FAILED.
+    - ``passed``: the historical test passed.
+    - ``failed``: pytest returned a non-zero exit code.
+    - ``error``: the historical test could not be executed (for example a
+      subprocess timeout); treated as a failure because it cannot be
+      verified.
+
+    Entries without an explicit ``status`` fall back to the ``error`` /
+    ``passed`` fields, so an unclassified non-passing entry still fails the
+    run.
+    """
+    if not regression_test_results:
+        return None
+
+    failed: list[str] = []
+    errored: list[str] = []
+
+    for entry in regression_test_results:
+        if not isinstance(entry, dict):
+            continue
+        status = historical_entry_status(entry)
+
+        name = str(entry.get("test_file") or "unknown test")
+        if status == "failed":
+            failed.append(name)
+        elif status == "error":
+            reason = str(entry.get("error") or "").strip()
+            if reason:
+                errored.append(f"{name}: {reason[:200]}")
+            else:
+                errored.append(name)
+        # "skipped" and "passed" never fail the run.
+
+    if not failed and not errored:
+        return None
+
+    lines = []
+    if failed:
+        lines.append(
+            "Historical regression tests failed: "
+            + ", ".join(sorted(failed))
+        )
+    if errored:
+        lines.append(
+            "Historical regression tests could not be executed: "
+            + ", ".join(sorted(errored))
+        )
+    lines.append("See the GitHub Actions logs for details.")
+    return RuntimeError("\n".join(lines))
+
+
 def final_failure_error(
     *,
     environment_ready: bool,
@@ -265,35 +449,49 @@ def final_failure_error(
     conversation_error: str | None,
     environment_verification: dict,
     report_valid: bool,
+    regression_test_results: list | None = None,
 ) -> RuntimeError | None:
     """Choose the terminal error, never masking a failed verification as a test failure."""
     if not environment_ready:
         details = "\n".join(environment_verification.get("failures", [])) or "(none)"
-        return RuntimeError(
+        failure = RuntimeError(
             "Test generation could not proceed because independent environment "
             "verification failed.\n"
             f"Test suite executed: {'yes' if test_suite_executed else 'no'}\n"
             f"Agent/conversation error (full traceback):\n{conversation_error or '(none)'}\n"
             f"Environment verification failures:\n{details}"
         )
-    if not test_suite_executed:
+    elif not test_suite_executed:
         reason = (
             "The test command was attempted but did not return a verifiable result."
             if test_execution_attempted
             else "The test command was not executed."
         )
-        return RuntimeError(
+        failure = RuntimeError(
             f"{reason}\n"
             f"Agent/conversation error (full traceback):\n{conversation_error or '(none)'}"
         )
-    if test_result.exit_code != 0:
-        return RuntimeError(
+    elif test_result.exit_code != 0:
+        failure = RuntimeError(
             "Repository test command reported failures. "
             "See the GitHub Actions logs for details."
         )
-    if not report_valid:
-        return RuntimeError("Agent report failed schema or evidence validation.")
-    return None
+    elif not report_valid:
+        failure = RuntimeError("Agent report failed schema or evidence validation.")
+    else:
+        failure = None
+
+    # A failing historical approved regression test must fail the run too,
+    # while SKIPPED (no approved historical tests) must not.
+    historical_failure = historical_failure_error(regression_test_results)
+
+    if failure is not None and historical_failure is not None:
+        # Preserve the generated-test failure message and add the historical
+        # one so neither is masked.
+        return RuntimeError(f"{failure}\n\n{historical_failure}")
+    if failure is not None:
+        return failure
+    return historical_failure
 
 
 def get_changed_files(repo_path, base_sha, head_sha):
@@ -361,6 +559,10 @@ def _main():
     pr_body = os.getenv("PR_BODY", "")
     base_sha = os.getenv("PR_BASE_SHA", "")
     head_sha = os.getenv("PR_HEAD_SHA", "")
+
+    # Regression test availability from workflow environment.
+    regression_available = os.getenv("REGRESSION_AVAILABLE", "").lower() == "true"
+    regression_manifest_path = os.getenv("REGRESSION_MANIFEST_PATH", "")
 
     # Detect relevant changes before starting OpenHands or using the API.
     changed_files = get_changed_files(repo_path, base_sha, head_sha)
@@ -1285,6 +1487,108 @@ and the test_cases.txt document.
                     if member.isfile() and member.name.startswith("tests/generated/")
                 }
             )
+            # Execute approved regression tests if available.
+            regression_test_results = []
+            regression_load_error = None
+            if regression_available:
+                regression_tests_dir, regression_load_error = (
+                    validate_regression_source(regression_manifest_path)
+                )
+                if regression_load_error is None:
+                    try:
+                        import subprocess
+
+                        # Determine PR source directory for import path
+                        # The PR source is checked out to 'pr-source' in the workflow
+                        pr_source_dir = Path(os.environ.get("PR_SOURCE_DIR", "pr-source")).resolve()
+                        if not pr_source_dir.exists():
+                            # Fallback: check common locations
+                            workspace = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
+                            pr_source_dir = workspace / "pr-source"
+
+                        # Build PYTHONPATH: PR source first, then preserve existing
+                        existing_pythonpath = os.environ.get("PYTHONPATH", "")
+                        pythonpath_parts = []
+                        if pr_source_dir.exists():
+                            pythonpath_parts.append(str(pr_source_dir))
+                        if existing_pythonpath:
+                            pythonpath_parts.append(existing_pythonpath)
+                        pythonpath_env = ":".join(pythonpath_parts) if pythonpath_parts else None
+
+                        print(f"PR source directory: {pr_source_dir}")
+                        print(f"PYTHONPATH for historical tests: {pythonpath_env}")
+
+                        regression_test_files = list(
+                            regression_tests_dir.rglob("*.py")
+                        )
+                        print(
+                            f"Found {len(regression_test_files)} regression test files"
+                        )
+
+                        # Build subprocess environment
+                        subprocess_env = os.environ.copy()
+                        if pythonpath_env:
+                            subprocess_env["PYTHONPATH"] = pythonpath_env
+
+                        for test_file in regression_test_files:
+                            try:
+                                result = subprocess.run(
+                                    ["pytest", str(test_file), "-v"],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=120,
+                                    cwd=regression_tests_dir,
+                                    env=subprocess_env,
+                                )
+                                regression_test_results.append(
+                                    {
+                                        "test_file": str(
+                                            test_file.relative_to(
+                                                regression_tests_dir
+                                            )
+                                        ),
+                                        "exit_code": result.returncode,
+                                        "stdout": result.stdout[-500:]
+                                        if result.stdout
+                                        else "",
+                                        "stderr": result.stderr[-500:]
+                                        if result.stderr
+                                        else "",
+                                        "passed": result.returncode == 0,
+                                        "status": (
+                                            "passed"
+                                            if result.returncode == 0
+                                            else "failed"
+                                        ),
+                                    }
+                                )
+                            except Exception as exc:
+                                regression_test_results.append(
+                                    {
+                                        "test_file": str(
+                                            test_file.relative_to(
+                                                regression_tests_dir
+                                            )
+                                        ),
+                                        "error": str(exc),
+                                        "passed": False,
+                                        "status": "error",
+                                    }
+                                )
+                    except Exception as exc:
+                        regression_load_error = (
+                            "Could not execute approved regression tests: "
+                            f"{exc}"
+                        )
+                        print(
+                            f"Could not load or execute regression tests: {exc}"
+                        )
+            regression_test_results = finalize_regression_results(
+                regression_test_results,
+                load_error=regression_load_error,
+                regression_status=os.getenv("REGRESSION_STATUS", "SKIPPED"),
+            )
+            report["regression_test_results"] = regression_test_results
             report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
             print("\nGenerated tests retrieved from Docker sandbox.")
@@ -1292,6 +1596,9 @@ and the test_cases.txt document.
             # Publish results in GitHub Actions job summary.
             summary_path = os.getenv("GITHUB_STEP_SUMMARY")
 
+            overall_result = final_result_label(
+                test_result.exit_code, regression_test_results
+            )
             if summary_path:
                 with open(summary_path, "a", encoding="utf-8") as summary:
                     summary.write(
@@ -1300,7 +1607,7 @@ and the test_cases.txt document.
                         f"- Base: `{base_sha}`\n"
                         f"- Head: `{head_sha}`\n"
                         f"- Sandbox: `{server_image}`\n"
-                        f"- Result: {'PASSED' if test_result.exit_code == 0 else 'FAILED'}\n"
+                        f"- Result: {overall_result}\n"
                         f"- Failure category: {report['final_failure_category'] or 'none'}\n"
                         f"- Attempts: {len(attempt_records)}\n\n"
                         f"- Agent report valid: {'yes' if report['report_valid'] else 'no'}\n\n"
@@ -1317,6 +1624,7 @@ and the test_cases.txt document.
                 conversation_error=conversation_error,
                 environment_verification=environment_verification,
                 report_valid=report["report_valid"],
+                regression_test_results=regression_test_results,
             )
             if failure is not None:
                 if conversation_exception is not None:

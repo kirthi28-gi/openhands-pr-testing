@@ -173,3 +173,102 @@ def test_user_comment_is_not_treated_as_workflow_comment():
     }]
 
     assert find_owned_comment(comments) is None
+
+
+def _historical_comment(entries):
+    """Build a PR comment whose regression section carries ``entries``."""
+    return build_comment(
+        {
+            "environment_ready": True,
+            "test_suite_executed": True,
+            "harness_final_exit_code": 0,
+            "regression_test_results": entries,
+        },
+        {},
+        "",
+        "",
+    )
+
+
+def test_execution_error_entry_counted_as_failed_not_skipped():
+    """A timeout/execution-error entry must read as failed, not skipped."""
+    body = _historical_comment(
+        [
+            {
+                "test_file": "tests/generated/test_old_timeout.py",
+                "error": "Timeout > 120 seconds",
+                "passed": False,
+                "status": "error",
+            }
+        ]
+    )
+
+    assert (
+        "- **0/1** historical tests passed, 1 failed, 0 skipped" in body
+    )
+    assert "1 skipped" not in body
+
+
+def test_synthetic_skipped_entry_remains_skipped():
+    """The no-approved-tests entry stays SKIPPED in the comment."""
+    body = _historical_comment(
+        [
+            {
+                "test_file": "(approved regression tests)",
+                "error": "Approved regression tests not executed (SKIPPED)",
+                "passed": False,
+                "status": "skipped",
+            }
+        ]
+    )
+
+    assert (
+        "- **0/1** historical tests passed, 0 failed, 1 skipped" in body
+    )
+    assert "1 failed" not in body
+
+
+def test_status_field_drives_all_historical_counts():
+    """passed/failed/error/skipped statuses map to the comment buckets."""
+    body = _historical_comment(
+        [
+            {"test_file": "ok.py", "passed": True, "status": "passed"},
+            {
+                "test_file": "bad.py",
+                "exit_code": 1,
+                "passed": False,
+                "status": "failed",
+            },
+            {
+                "test_file": "timeout.py",
+                "error": "Timeout > 120 seconds",
+                "passed": False,
+                "status": "error",
+            },
+            {
+                "test_file": "(approved regression tests)",
+                "error": "Approved regression tests not executed (SKIPPED)",
+                "passed": False,
+                "status": "skipped",
+            },
+        ]
+    )
+
+    assert (
+        "- **1/4** historical tests passed, 2 failed, 1 skipped" in body
+    )
+
+
+def test_legacy_entries_without_status_keep_legacy_counts():
+    """Older reports (no status field) render exactly as before."""
+    body = _historical_comment(
+        [
+            {"test_file": "ok.py", "passed": True},
+            {"test_file": "bad.py", "passed": False},
+            {"test_file": "legacy_error.py", "passed": False, "error": "boom"},
+        ]
+    )
+
+    assert (
+        "- **1/3** historical tests passed, 1 failed, 1 skipped" in body
+    )

@@ -1,0 +1,87 @@
+name: Promote Regression Tests
+
+# Promotes pending regression tests to approved status after a PR is merged
+# into this (source) repository.
+#
+# Triggered by the merged PR event in the SOURCE repository, not by a PR in
+# the regression repository. It checks out this repository to obtain the
+# promotion script and checks out the regression repository with
+# TARGET_REPO_TOKEN, then promotes exactly
+# pending/{owner}__{repo}__pr-{N}/ to approved/{owner}__{repo}__pr-{N}/ on
+# the regression repository's default branch.
+#
+# pull_request_target is used instead of pull_request so that TARGET_REPO_TOKEN
+# is available for PRs opened from forks (secrets are withheld for fork PRs on
+# pull_request events). Only the base branch of this repository and the
+# regression repository are checked out; PR head code is never executed here.
+
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  promote-tests:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout source repository automation
+        uses: actions/checkout@v4
+        with:
+          path: trusted
+
+      - name: Checkout regression repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/openhands-regression-tests
+          token: ${{ secrets.TARGET_REPO_TOKEN }}
+          path: regression-repo
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Promote specific pending tests to approved
+        env:
+          TARGET_REPO_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
+          # Canonical source repository identity: the repository that
+          # received (and merged) the PR. Must match the SOURCE_REPO used by
+          # the upload workflow so the pending directory names line up,
+          # including for PRs opened from forks.
+          SOURCE_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python trusted/.github/scripts/promote_regression_tests.py \
+            --source-repo "${SOURCE_REPO}" \
+            --pr-number "${PR_NUMBER}" \
+            --regression-repo-dir regression-repo
+
+      - name: Upload approved tests artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: approved-regression-tests
+          path: regression-repo/approved/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Publish promotion results
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
+        run: |
+          echo "Promotion finished."
+          if [ -d regression-repo/approved ]; then
+            echo "Approved tests:"
+            ls -la regression-repo/approved/
+          else
+            echo "No approved tests found."
+          fi

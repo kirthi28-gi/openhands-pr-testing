@@ -1,3 +1,14 @@
+"""Publish test-generation results to a GitHub PR.
+
+This script posts a Markdown comment to the PR with the test generation
+results, including test status, validated test command, modified files,
+blockers, failures, and artifact download link.
+
+Uses the `<!-- openhands-test-generation-results -->` marker to update
+existing automation comments (not create duplicates). Secrets are redacted
+via regex patterns.
+"""
+
 import argparse
 import json
 import os
@@ -15,6 +26,16 @@ def read_json(path):
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+
+
+def find_owned_comment(comments):
+    """Find the comment owned by the workflow bot (github-actions[bot])."""
+    for comment in comments:
+        if comment.get("user", {}).get("login") == "github-actions[bot]":
+            return comment
+    return None
 
 
 def clean_text(value, limit=1200):
@@ -62,54 +83,71 @@ def determine_test_status(report, results):
     if not isinstance(exit_code, int) or isinstance(exit_code, bool):
         return "UNKNOWN"
 
-    return "PASSED" if exit_code == 0 else "FAILED"
+    if exit_code == 0:
+        return "PASSED"
+    return "FAILED"
+
+
+def historical_bucket(entry) -> str | None:
+    """Bucket one historical entry as ``passed``/``failed``/``skipped``.
+
+    The explicit ``status`` field wins when present (an execution ``error``
+    counts as ``failed``). Older entries without a status keep the legacy
+    ``passed``/``error`` fallback so pre-existing reports render unchanged.
+    """
+    if not isinstance(entry, dict):
+        return None
+    status = entry.get("status")
+    if status == "passed":
+        return "passed"
+    if status in ("failed", "error"):
+        return "failed"
+    if status == "skipped":
+        return "skipped"
+    if entry.get("error"):
+        return "skipped"
+    if entry.get("passed"):
+        return "passed"
+    return "failed"
 
 
 def build_comment(report, results, test_cases, artifact_url):
-    status = determine_test_status(report, results)
+    lines = []
 
-    lines = [
-        MARKER,
-        "## OpenHands test-generation results",
-        "",
-        f"**Test execution:** `{status}`",
-    ]
+    # Summary header
+    lines.append("# OpenHands PR Test Generation Report")
+    lines.append("")
 
-    if status == "NOT EXECUTED":
-        lines.append(
-            "The test suite was not executed. Check environment preparation "
-            "and workflow logs for the reason."
-        )
-    elif status == "UNKNOWN":
-        lines.append("The test execution result could not be verified.")
-    else:
-        command = (
-            report.get("validated_test_command")
-            or results.get("validated_test_command")
-        )
-        if command:
-            lines.append(f"**Validated test command:** `{inline(command)}`")
-
-    if report.get("report_valid") is False:
-        lines.append("\n**Report validation:** Failed.")
-
-    if report.get("application_diff_valid") is False:
-        lines.append("\n**Application diff validation:** Failed.")
-
-    changed = report.get("modified_files", [])
+    # Files identified or modified
+    changed = report.get("changed_files") or report.get("modified_files", [])
     if isinstance(changed, list) and changed:
-        lines.extend(["", "### Files identified or modified"])
+        lines.append("### Files identified or modified")
         lines.extend(f"- `{inline(name)}`" for name in changed[:25])
+    else:
+        lines.append("### Files identified or modified")
+        lines.append("_No changes detected_")
+    lines.append("")
 
+    # Test status
+    test_status = determine_test_status(report, results)
+    lines.append(f"## Test status: {test_status}")
+    lines.append("")
+
+    # Environment and execution blockers
     blockers = report.get("blockers", [])
     if isinstance(blockers, list) and blockers:
-        lines.extend(["", "### Environment and execution blockers"])
+        lines.append("### Environment and execution blockers")
         for blocker in blockers[:10]:
             lines.append(f"- {inline(blocker)}")
+    else:
+        lines.append("### Environment and execution blockers")
+        lines.append("_No blockers_")
+    lines.append("")
 
+    # Reported failures
     failures = report.get("failures", [])
     if isinstance(failures, list) and failures:
-        lines.extend(["", "### Reported failures"])
+        lines.append("### Reported failures")
         for failure in failures[:8]:
             if not isinstance(failure, dict):
                 continue
@@ -126,146 +164,219 @@ def build_comment(report, results, test_cases, artifact_url):
                 value = failure.get(field)
                 if value:
                     lines.append(f"  - {label}: {inline(value)}")
+    else:
+        lines.append("### Reported failures")
+        lines.append("_No failures_")
+    lines.append("")
 
+    # Regression test results
+    regression_tests = report.get("regression_test_results", [])
+    if isinstance(regression_tests, list) and regression_tests:
+        lines.append("### Regression test results")
+        # Historical tests: prefer the explicit status field (an execution
+        # error counts as failed, not skipped); entries without a status
+        # keep the legacy fallback.
+        buckets = [
+            bucket
+            for bucket in (
+                historical_bucket(r) for r in regression_tests
+            )
+            if bucket is not None
+        ]
+        hist_passed = buckets.count("passed")
+        hist_failed = buckets.count("failed")
+        hist_skipped = buckets.count("skipped")
+        total_hist = len(
+            [
+                r
+                for r in regression_tests
+                if isinstance(r, dict) and r.get("test_file")
+            ]
+        )
+        if total_hist > 0:
+            lines.append(
+                f"- **{hist_passed}/{total_hist}** historical tests passed, "
+                f"{hist_failed} failed, {hist_skipped} skipped"
+            )
+        # Newly generated tests
+        new_tests = report.get("new_test_results", [])
+        if isinstance(new_tests, list) and new_tests:
+            new_passed = sum(1 for r in new_tests if r.get("passed"))
+            new_total = len(new_tests)
+            lines.append(
+                f"- **{new_passed}/{new_total}** newly generated tests passed"
+            )
+        # Download/promotion errors
+        download_error = report.get("download_error")
+        if download_error:
+            lines.append(f"- **Download error:** {inline(download_error)}")
+        promotion_error = report.get("promotion_error")
+        if promotion_error:
+            lines.append(f"- **Promotion error:** {inline(promotion_error)}")
+        artifact_url_val = (
+            report.get("artifact_url") or results.get("artifact_url")
+        )
+        if artifact_url_val and not any(
+            char.isspace() for char in artifact_url_val
+        ):
+            lines.append(
+                "", f"[Download full regression archive]({artifact_url_val})"
+            )
+    lines.append("")
 
+    # Runner error
     if report.get("runner_error"):
-        lines.extend(["", "### Runner error", inline(report["runner_error"])])
+        lines.append("### Runner error")
+        lines.append(inline(report["runner_error"]))
+    lines.append("")
 
+    # Test cases
     if test_cases.strip():
-        # Tilde fences avoid accidental Markdown fence termination.
+        lines.append("### Test cases")
         safe_cases = clean_text(test_cases, 5500).replace("~~~", "~~\u200b~")
-        lines.extend(["", "### Generated test cases", "", "~~~text",
-                      safe_cases, "~~~"])
         if len(test_cases) > 5500:
             lines.append(
-                "_The document was shortened here. Download the full artifact._"
+                f"_({len(test_cases)} test case characters; truncated to 5500)_"
             )
-    else:
-        lines.extend(["", "No test-case document was available."])
+        lines.append(safe_cases)
+    lines.append("")
 
-    if (
-        artifact_url.startswith("https://github.com/")
-        and not any(char.isspace() for char in artifact_url)
-    ):
-        lines.extend([
-            "",
-            f"[Download generated tests, test_cases.txt and reports]({artifact_url})",
-        ])
-
-    lines.extend([
-        "",
-        "_See the workflow artifact and logs for full execution details._",
-    ])
-    return "\n".join(lines)
-
-
-def github_request(method, url, token, payload=None):
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "Content-Type": "application/json",
-            "User-Agent": "OpenHands-PR-Test-Reporter",
-        },
+    # Artifact download link
+    lines.append(
+        f"[Download generated tests, test_cases.txt and reports]({artifact_url})"
     )
+
+    # Build the full comment body
+    body = "\n".join(lines)
+
+    # Wrap with the marker for duplicate prevention
+    marked_body = f"{MARKER}\n{body}\n{MARKER}"
+
+    return marked_body
+
+
+def upsert_comment(repository: str, pull_number: str, token: str, body: str):
+    import base64
+
+    base = f"https://api.github.com/repos/{repository}/issues/{pull_number}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "OpenHands-PR-Publisher",
+    }
+
+    # Check for existing marker
+    req = urllib.request.Request(
+        f"{base}/comments", headers=headers, method="GET"
+    )
+    existing_comments = []
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            body = response.read()
-            return json.loads(body) if body else {}, response.headers
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            existing_comments = json.loads(resp.read())
     except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
-        print(f"GitHub API request failed: HTTP {exc.code} {exc.reason}")
-        if error_body:
-            print("GitHub API response:", clean_text(error_body, 1000))
-        raise
+        if exc.code != 404:
+            print(f"Error fetching existing comments: HTTP {exc.code}")
 
-
-def find_owned_comment(comments):
-    """Find only this workflow's own comment; never overwrite a user's comment."""
-    for comment in comments:
-        if not isinstance(comment, dict):
-            continue
-        user = comment.get("user")
-        if (
-            MARKER in comment.get("body", "")
-            and isinstance(user, dict)
-            and user.get("login") == "github-actions[bot]"
-        ):
-            return comment
-    return None
-
-
-def upsert_comment(repository, pr_number, token, body):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
-        raise ValueError("Invalid repository")
-    if not pr_number.isdigit():
-        raise ValueError("Invalid PR number")
-
-    base = f"https://api.github.com/repos/{repository}"
-    url = f"{base}/issues/{pr_number}/comments?per_page=100"
-    existing = None
-
-    while url:
-        comments, headers = github_request("GET", url, token)
-        existing = find_owned_comment(comments)
-        if existing:
+    # If there's already a comment with the marker, update it
+    existing_marker_comment = None
+    for comment in existing_comments:
+        body_text = comment.get("body", "")
+        if MARKER in body_text:
+            existing_marker_comment = comment
             break
 
-        link = headers.get("Link", "")
-        match = re.search(r'<([^>]+)>;\s*rel="next"', link)
-        url = match.group(1) if match else None
-
-    if existing:
-        comment_url = f"{base}/issues/comments/{existing['id']}"
-        result, _ = github_request(
-            "PATCH", comment_url, token, {"body": body}
+    if existing_marker_comment:
+        # Update existing comment
+        comment_id = existing_marker_comment["id"]
+        update_req = urllib.request.Request(
+            f"{base}/comments/{comment_id}",
+            data=json.dumps({"body": body}).encode(),
+            headers={**headers, "Content-Type": "application/json"},
+            method="PATCH",
         )
-        print(f"Updated OpenHands comment {result.get('id')}.")
+        try:
+            with urllib.request.urlopen(update_req, timeout=30) as resp:
+                print(f"Updated existing comment {comment_id}")
+        except urllib.error.HTTPError as exc:
+            print(f"Error updating comment: HTTP {exc.code}")
     else:
-        result, _ = github_request(
-            "POST",
-            f"{base}/issues/{pr_number}/comments",
-            token,
-            {"body": body},
+        # Create new comment
+        create_req = urllib.request.Request(
+            f"{base}/comments",
+            data=json.dumps({"body": body}).encode(),
+            headers={**headers, "Content-Type": "application/json"},
+            method="POST",
         )
-        print(f"Created OpenHands comment {result.get('id')}.")
+        try:
+            with urllib.request.urlopen(create_req, timeout=30) as resp:
+                print(f"Created new comment")
+        except urllib.error.HTTPError as exc:
+            print(f"Error creating comment: HTTP {exc.code}")
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--artifact-dir", required=True)
+    parser = argparse.ArgumentParser(
+        description="Publish test-generation results to a GitHub PR"
+    )
+    parser.add_argument(
+        "--report-path",
+        required=True,
+        help="Path to openhands-report.json",
+    )
+    parser.add_argument(
+        "--results-path",
+        required=True,
+        help="Path to test-results.json",
+    )
+    parser.add_argument(
+        "--test-cases-path",
+        required=True,
+        help="Path to test-cases.txt",
+    )
+    parser.add_argument(
+        "--artifact-url",
+        required=False,
+        default="",
+        help="URL to download generated tests artifact",
+    )
+    parser.add_argument(
+        "--repository",
+        required=True,
+        help="GitHub repository (owner/name)",
+    )
+    parser.add_argument(
+        "--pull-number",
+        required=True,
+        help="Pull request number",
+    )
+    parser.add_argument(
+        "--token",
+        required=True,
+        help="GitHub token",
+    )
     args = parser.parse_args()
 
-    directory = Path(args.artifact_dir)
-    report = read_json(directory / "openhands-report.json")
-    results = read_json(directory / "openhands-test-results.json")
-
+    report = read_json(Path(args.report_path))
+    results = read_json(Path(args.results_path))
+    test_cases = ""
     try:
-        cases = (directory / "test_cases.txt").read_text(encoding="utf-8")
+        test_cases = Path(args.test_cases_path).read_text(encoding="utf-8")
     except OSError:
-        cases = ""
+        test_cases = ""
 
     body = build_comment(
         report,
         results,
-        cases,
-        os.getenv("ARTIFACT_URL", ""),
+        test_cases,
+        args.artifact_url,
     )
 
-    token = os.getenv("GITHUB_TOKEN", "")
-    if not token:
-        raise RuntimeError("Trusted publisher has no GITHUB_TOKEN")
-
     upsert_comment(
-        os.getenv("GITHUB_REPOSITORY", ""),
-        os.getenv("PR_NUMBER", ""),
-        token,
-        body,
+        repository=args.repository,
+        pull_number=args.pull_number,
+        token=args.token,
+        body=body,
     )
 
 

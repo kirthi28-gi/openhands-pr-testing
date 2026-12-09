@@ -9,6 +9,11 @@ concurrency:
   group: openhands-test-generation
   cancel-in-progress: false
 
+# GITHUB_TOKEN is only used to read the repository (PR diff preparation).
+# All writes to the regression repository authenticate with the
+# TARGET_REPO_TOKEN PAT on the regression-repo checkout; GITHUB_TOKEN can
+# never write to another repository regardless of this block, so
+# `contents: read` is the minimum required permission.
 permissions:
   contents: read
   pull-requests: write
@@ -40,6 +45,47 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Checkout regression repository (permanent Git storage)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/openhands-regression-tests
+          token: ${{ secrets.TARGET_REPO_TOKEN }}
+          path: regression-repo
+          persist-credentials: true
+
+      - name: Download approved regression tests
+        id: regression-download
+        if: always()
+        env:
+          REGRESSION_REPO: ${{ github.repository_owner }}/openhands-regression-tests
+          REGRESSION_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          python trusted/.github/scripts/download_regression_tests.py \
+            --regression-repo "${REGRESSION_REPO}" \
+            --regression-repo-dir regression-repo \
+            --source-repo "${SOURCE_REPO}" \
+            --token "${REGRESSION_TOKEN}" \
+            --output-dir trusted/regression-tests \
+            --validate
+
+      - name: Set regression test environment
+        if: always()
+        env:
+          REGRESSION_MANIFEST: ${{ steps.regression-download.outputs.manifest }}
+          REGRESSION_STATUS: ${{ steps.regression-download.outputs.status }}
+        run: |
+          if [ -n "${REGRESSION_MANIFEST}" ]; then
+            echo "REGRESSION_AVAILABLE=true" >> $GITHUB_ENV
+            echo "REGRESSION_MANIFEST_PATH=${REGRESSION_MANIFEST}" >> $GITHUB_ENV
+            echo "REGRESSION_STATUS=${REGRESSION_STATUS:-OK}" >> $GITHUB_ENV
+            echo "Approved regression tests loaded (${REGRESSION_STATUS:-OK})."
+          else
+            echo "REGRESSION_AVAILABLE=false" >> $GITHUB_ENV
+            echo "REGRESSION_STATUS=${REGRESSION_STATUS:-SKIPPED}" >> $GITHUB_ENV
+            echo "Historical regression tests SKIPPED (${REGRESSION_STATUS:-SKIPPED})."
+          fi
 
       - name: Prepare PR diff
         env:
@@ -228,6 +274,29 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      - name: Upload regression tests pending
+        if: always()
+        env:
+          REGRESSION_REPO: ${{ github.repository_owner }}/openhands-regression-tests
+          REGRESSION_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SOURCE_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+        # Commits pending tests + METADATA.json to the regression
+        # repository's default branch as
+        # pending/{owner}__{repo}__pr-{N}/ and fails the step if the push
+        # fails. The regression-repo checkout above provides the
+        # TARGET_REPO_TOKEN credentials used by the push.
+        run: |
+          python trusted/.github/scripts/upload_regression_tests.py \
+            --artifact-dir trusted/generated-tests \
+            --regression-repo "${REGRESSION_REPO}" \
+            --regression-repo-dir regression-repo \
+            --token "${REGRESSION_TOKEN}" \
+            --pr-number "${PR_NUMBER}" \
+            --source-repo "${SOURCE_REPO}" \
+            --commit-sha "${COMMIT_SHA}"
+
       - name: Publish test-generation results to PR
         if: always()
         env:
@@ -237,7 +306,13 @@ jobs:
           ARTIFACT_URL: ${{ steps.upload-tests.outputs.artifact-url }}
         run: |
           python trusted/.github/scripts/publish_pr_results.py \
-            --artifact-dir trusted/generated-tests
+            --report-path trusted/generated-tests/openhands-report.json \
+            --results-path trusted/generated-tests/openhands-test-results.json \
+            --test-cases-path trusted/generated-tests/test_cases.txt \
+            --repository "${GITHUB_REPOSITORY}" \
+            --pull-number "${PR_NUMBER}" \
+            --token "${GITHUB_TOKEN}" \
+            --artifact-url "${ARTIFACT_URL}"
 
       - name: Cleanup gateway, proxy and network
         if: always()
