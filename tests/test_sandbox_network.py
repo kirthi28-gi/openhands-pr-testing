@@ -2,12 +2,12 @@
 
 The sandbox uses a trusted LLM gateway with certificate-based authentication.
 Session keys are NOT forwarded to the untrusted sandbox.
-import subprocess
-import tempfile
 """
 
 from __future__ import annotations
 
+import subprocess
+import tempfile
 import json
 import os
 import sys
@@ -147,7 +147,7 @@ def test_pipefail_no_match() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         result = subprocess.run(
             ["bash", "-c",
-             f"sudoers_to_remove=$(find {tmpdir} -type f -exec grep -l oopenhands {{}} + 2>/dev/null || true); "
+             f"sudoers_to_remove=$(find {tmpdir} -type f -exec grep -l openhands {{}} + 2>/dev/null || true); "
              f"if [ -n \"$sudoers_to_remove\" ]; then echo \"REMOVE: $sudoers_to_remove\"; else echo \"No files to remove\"; fi"],
             capture_output=True, text=True
         )
@@ -157,28 +157,21 @@ def test_pipefail_no_match() -> None:
 def test_sudoers_pipefail_no_match() -> None:
     """Verify grep exit code 1 (no matches) does not cause pipeline failure."""
     import subprocess
-    # Simulate the safe pattern from sandbox_command_isolation.py
-    # When grep finds no matches, exit code is 1; with the || true pattern
-    # or conditional check, this is treated as success, not an error.
-    result = subprocess.run(
-        ["bash", "-c",
-         "set +e\n"
-         "sudoers_found=$(find /tmp -type f -exec grep -l oopenhands {} + 2>/dev/null)\n"
-         "sudoers_rc=$?\n"
-         "set -e\n"
-         "if [ \"$sudoers_rc\" -gt 1 ]; then\n"
-         "  echo GENUINE_ERROR\n"
-         "  exit 1\n"
-         "fi\n"
-         "if [ -n \"$sudoers_found\" ]; then\n"
-         "  echo REMOVE: $sudoers_found\n"
-         "else\n"
-         "  echo NO_MATCH_OK\n"
-         "fi"],
-        capture_output=True, text=True
-    )
-    assert result.returncode == 0, f"Expected 0, got {result.returncode}: {result.stdout}"
-    assert "NO_MATCH_OK" in result.stdout
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        result = subprocess.run(
+            ["bash", "-c",
+             'sudoers_found=$(find "$1" -type f -exec grep -l openhands {} + 2>/dev/null); '
+             'sudoers_rc=$?; '
+             'if [ "$sudoers_rc" -gt 1 ]; then echo GENUINE_ERROR; exit 1; fi; '
+             'if [ -n "$sudoers_found" ]; then echo REMOVE: "$sudoers_found"; '
+             'else echo NO_MATCH_OK; fi',
+             "bash", tmpdir],
+            capture_output=True, text=True
+        )
+        assert result.returncode == 0
+        assert "NO_MATCH_OK" in result.stdout
 
 
 def test_sudoers_pipefail_with_match() -> None:
@@ -191,7 +184,7 @@ def test_sudoers_pipefail_with_match() -> None:
         result = subprocess.run(
             ["bash", "-c",
              "set +e\n"
-             "sudoers_found=$(find " + tmpdir + " -type f -exec grep -l oopenhands {} + 2>/dev/null)\n"
+             "sudoers_found=$(find " + tmpdir + " -type f -exec grep -l openhands {} + 2>/dev/null)\n"
              "sudoers_rc=$?\n"
              "set -e\n"
              "if [ \"$sudoers_rc\" -gt 1 ]; then\n"
@@ -212,34 +205,28 @@ def test_sudoers_conditional_check() -> None:
     """Verify the conditional check: no match = success, match = remove."""
     import subprocess
     # Test case 1: No matching files -> NO_MATCH_OK
-    result = subprocess.run(
-        ["bash", "-c",
-         "set +e\n"
-         "sudoers_found=$(find /tmp -type f -exec grep -l oopenhands {} + 2>/dev/null)\n"
-         "sudoers_rc=$?\n"
-         "set -e\n"
-         "if [ \"$sudoers_rc\" -gt 1 ]; then\n"
-         "  echo GENUINE_ERROR\n"
-         "  exit 1\n"
-         "fi\n"
-         "if [ -n \"$sudoers_found\" ]; then\n"
-         "  echo REMOVE: $sudoers_found\n"
-         "else\n"
-         "  echo NO_MATCH_OK\n"
-         "fi"],
-        capture_output=True, text=True
-    )
-    assert result.returncode == 0
-    assert "NO_MATCH_OK" in result.stdout
+    with tempfile.TemporaryDirectory() as tmpdir1:
+        result = subprocess.run(
+            ["bash", "-c",
+             'sudoers_found=$(find "$1" -type f -exec grep -l openhands {} + 2>/dev/null); '
+             'sudoers_rc=$?; '
+             'if [ "$sudoers_rc" -gt 1 ]; then echo GENUINE_ERROR; exit 1; fi; '
+             'if [ -n "$sudoers_found" ]; then echo REMOVE: "$sudoers_found"; '
+             'else echo NO_MATCH_OK; fi',
+             "bash", tmpdir1],
+            capture_output=True, text=True
+        )
+        assert result.returncode == 0
+        assert "NO_MATCH_OK" in result.stdout
 
     # Test case 2: With matching file -> REMOVE + file deleted
     with tempfile.TemporaryDirectory() as tmpdir2:
         with open(os.path.join(tmpdir2, "match_file"), "w") as f:
-            f.write("%openhand ALL=(ALL) ALL\n")
+            f.write("%openhands ALL=(ALL) ALL\n")
         result = subprocess.run(
             ["bash", "-c",
              "set +e\n"
-             "sudoers_found=$(find " + tmpdir2 + " -type f -exec grep -l oopenhands {} + 2>/dev/null)\n"
+             "sudoers_found=$(find " + tmpdir2 + " -type f -exec grep -l openhands {} + 2>/dev/null)\n"
              "sudoers_rc=$?\n"
              "set -e\n"
              "if [ \"$sudoers_rc\" -gt 1 ]; then\n"
