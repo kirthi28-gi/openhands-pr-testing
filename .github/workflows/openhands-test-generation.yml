@@ -300,7 +300,7 @@ jobs:
       - name: Publish test-generation results to PR
         if: always()
         env:
-          GITHUB_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           ARTIFACT_URL: ${{ steps.upload-tests.outputs.artifact-url }}
