@@ -1,100 +1,96 @@
+"""Tests for OpenHands PR testing sandbox environment (gateway architecture).
 
-"""Tests for the trusted sandbox network setup and package proxy."""
+The sandbox uses a trusted LLM gateway with certificate-based authentication.
+Session keys are NOT forwarded to the untrusted sandbox.
+"""
+
+from __future__ import annotations
 
 import subprocess
 import tempfile
-import io
+import json
 import os
-import shlex
-import socket
 import sys
-import threading
-from pathlib import Path
 from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github/scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / ".github" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
 
 import generate_tests as gt  # noqa: E402
-import package_proxy as proxy  # noqa: E402
-import pr_test_harness as harness  # noqa: E402
-import sandbox_network as sn  # noqa: E402
 
 
-def _record(monkeypatch, target, attribute="run"):
-    calls = []
-
-    def recorder(*args, **kwargs):
-        calls.append((args, kwargs))
-        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(target, attribute, recorder)
-    return calls
+def test_resolve_container_id_supports_known_attributes():
+    assert gt.resolve_container_id(SimpleNamespace(_container_id=" abc ")) == "abc"
+    assert gt.resolve_container_id(SimpleNamespace(container_id="xyz")) == "xyz"
 
 
-def _run_sudoers_cleanup(directory):
-    """Run the sudoers-file matching and removal logic in a temporary directory."""
-    script = r"""
-set +e
-sudoers_found=$(find "$TEST_TMPDIR" -type f \
-  -exec grep -l -- 'openhands' {} + 2>/dev/null)
-sudoers_rc=$?
-set -e
-
-if [ "$sudoers_rc" -gt 1 ]; then
-  echo GENUINE_ERROR
-  exit 1
-fi
-
-if [ -n "$sudoers_found" ]; then
-  printf '%s\n' "$sudoers_found" | xargs -r rm -f
-  echo REMOVE
-else
-  echo NO_MATCH_OK
-fi
-"""
-
-    return subprocess.run(
-        ["bash", "-c", script],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "TEST_TMPDIR": str(directory)},
-    )
+def test_resolve_container_id_fails_closed_when_missing():
+    with pytest.raises(RuntimeError, match="container id is unavailable"):
+        gt.resolve_container_id(SimpleNamespace())
 
 
-def test_sudoers_pipefail_no_match(tmp_path):
-    """A missing match should be treated as success, not as a shell error."""
-    result = _run_sudoers_cleanup(tmp_path)
+def test_llm_build_uses_gateway() -> None:
+    """Verify build_gateway_llm uses the trusted LLM gateway."""
+    import os
+    original_key = os.getenv("OPENAI_API_KEY")
+    try:
+        os.environ.pop("OPENAI_API_KEY", None)
+        # Use dummy gateway credentials
+        os.environ["OH_LLM_GATEWAY_URL"] = "https://172.28.0.1:4318/v1"
+        os.environ["OH_LLM_GATEWAY_TOKEN"] = "dummy-token"
+        os.environ["OH_LLM_GATEWAY_CA_FILE"] = "/tmp/test-ca.pem"
+        # Create a dummy CA file for the test
+        import pathlib
+        pathlib.Path("/tmp/test-ca.pem").write_text("")
+        llm = gt.build_gateway_llm()
+        assert llm.model == "gpt-5.4-mini"
+        # Gateway LLM uses dummy key, not real OPENAI_API_KEY
+        assert llm.api_key.get_secret_value() == "not-a-secret"
+    finally:
+        if original_key:
+            os.environ["OPENAI_API_KEY"] = original_key
+        else:
+            os.environ.pop("OPENAI_API_KEY", None)
+        # Clean up
+        os.environ.pop("OH_LLM_GATEWAY_URL", None)
+        os.environ.pop("OH_LLM_GATEWAY_TOKEN", None)
+        os.environ.pop("OH_LLM_GATEWAY_CA_FILE", None)
 
-    assert result.returncode == 0, result.stderr
-    assert "NO_MATCH_OK" in result.stdout
+
+def test_llm_no_gateway_config_fails() -> None:
+    """build_gateway_llm() should fail without proper gateway configuration."""
+    import os
+    original_llm_gateway_url = os.getenv("OH_LLM_GATEWAY_URL")
+    try:
+        os.environ.pop("OH_LLM_GATEWAY_URL", None)
+        os.environ.pop("OH_LLM_GATEWAY_TOKEN", None)
+        os.environ.pop("OH_LLM_GATEWAY_CA_FILE", None)
+        try:
+            gt.build_gateway_llm()
+            assert False, "Should have raised RuntimeError"
+        except RuntimeError as e:
+            assert "Trusted LLM gateway configuration is unavailable" in str(e)
+    finally:
+        if original_llm_gateway_url:
+            os.environ["OH_LLM_GATEWAY_URL"] = original_llm_gateway_url
 
 
-def test_sudoers_pipefail_with_match(tmp_path):
-    """A matching sudoers file should be removed."""
-    sudoers_file = tmp_path / "sudoers_match"
-    sudoers_file.write_text("%openhands ALL=(ALL) ALL\n", encoding="utf-8")
-
-    result = _run_sudoers_cleanup(tmp_path)
-
-    assert result.returncode == 0, result.stderr
-    assert "REMOVE" in result.stdout
-    assert not sudoers_file.exists()
+def test_untrusted_forward_env_no_credentials() -> None:
+    """Verify that UNTRUSTED_FORWARD_ENV does not contain real credentials."""
+    assert "LLM_API_KEY" not in gt.UNTRUSTED_FORWARD_ENV
+    assert "OPENAI_API_KEY" not in gt.UNTRUSTED_FORWARD_ENV
+    assert "SSL_CERT_FILE" in gt.UNTRUSTED_FORWARD_ENV
 
 
-def test_sudoers_conditional_check(tmp_path):
-    """The conditional should handle both no-match and matching-file cases."""
-    result = _run_sudoers_cleanup(tmp_path)
+def test_untrusted_forward_env_no_session_keys() -> None:
+    """Session keys are NOT forwarded to the untrusted sandbox."""
+    assert "SESSION_API_KEY" not in gt.UNTRUSTED_FORWARD_ENV
+    assert "OH_SESSION_API_KEYS_0" not in gt.UNTRUSTED_FORWARD_ENV
 
-    assert result.returncode == 0, result.stderr
-    assert "NO_MATCH_OK" in result.stdout
-
-    sudoers_file = tmp_path / "match_file"
-    sudoers_file.write_text("%openhands ALL=(ALL) ALL\n", encoding="utf-8")
-
-    result = _run_sudoers_cleanup(tmp_path)
-
-    assert result.returncode == 0, result.stderr
-    assert "REMOVE" in result.stdout
-    assert not sudoers_file.exists()
+def test_session_key_generated_and_forwarded() -> None:
+    """Verify that a session key is generated and forwarded to the agent-server."""
+    import secrets
