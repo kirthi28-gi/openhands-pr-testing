@@ -30,6 +30,74 @@ def _record(monkeypatch, target, attribute="run"):
     monkeypatch.setattr(target, attribute, recorder)
     return calls
 
+
+def _run_sudoers_cleanup(directory):
+    """Run the sudoers-file matching and removal logic in a temporary directory."""
+    script = r"""
+set +e
+sudoers_found=$(find "$TEST_TMPDIR" -type f \
+  -exec grep -l -- 'openhands' {} + 2>/dev/null)
+sudoers_rc=$?
+set -e
+
+if [ "$sudoers_rc" -gt 1 ]; then
+  echo GENUINE_ERROR
+  exit 1
+fi
+
+if [ -n "$sudoers_found" ]; then
+  printf '%s\n' "$sudoers_found" | xargs -r rm -f
+  echo REMOVE
+else
+  echo NO_MATCH_OK
+fi
+"""
+
+    return subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "TEST_TMPDIR": str(directory)},
+    )
+
+
+def test_sudoers_pipefail_no_match(tmp_path):
+    """A missing match should be treated as success, not as a shell error."""
+    result = _run_sudoers_cleanup(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "NO_MATCH_OK" in result.stdout
+
+
+def test_sudoers_pipefail_with_match(tmp_path):
+    """A matching sudoers file should be removed."""
+    sudoers_file = tmp_path / "sudoers_match"
+    sudoers_file.write_text("%openhands ALL=(ALL) ALL\n", encoding="utf-8")
+
+    result = _run_sudoers_cleanup(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "REMOVE" in result.stdout
+    assert not sudoers_file.exists()
+
+
+def test_sudoers_conditional_check(tmp_path):
+    """The conditional should handle both no-match and matching-file cases."""
+    result = _run_sudoers_cleanup(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "NO_MATCH_OK" in result.stdout
+
+    sudoers_file = tmp_path / "match_file"
+    sudoers_file.write_text("%openhands ALL=(ALL) ALL\n", encoding="utf-8")
+
+    result = _run_sudoers_cleanup(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "REMOVE" in result.stdout
+    assert not sudoers_file.exists()
+
+
 def test_create_network_uses_dedicated_ipv4_icc_disabled(monkeypatch):
     calls = []
     monkeypatch.setattr(sn, "network_exists", lambda: False)
@@ -59,13 +127,19 @@ def test_configure_firewall_installs_fail_closed_rules_and_hooks(monkeypatch):
 
     flat = [list(args) for args, _ in calls]
     assert ["-N", sn.CHAIN] in flat
-    assert any("-d" in rule and sn.METADATA in rule and "DROP" in rule for rule in flat)
+    assert any(
+        "-d" in rule and sn.METADATA in rule and "DROP" in rule
+        for rule in flat
+    )
     assert any("ESTABLISHED,RELATED" in " ".join(rule) for rule in flat)
     assert any(
         "--dport" in rule and str(sn.PROXY_PORT) in rule and "ACCEPT" in rule
         for rule in flat
     )
-    assert any("-d" in rule and sn.GATEWAY in rule and "DROP" in rule for rule in flat)
+    assert any(
+        "-d" in rule and sn.GATEWAY in rule and "DROP" in rule
+        for rule in flat
+    )
     assert any(rule[-1] == "DROP" and "-j" in rule for rule in flat)
     assert any("DOCKER-USER" in rule for rule in flat)
     assert any("INPUT" in rule for rule in flat)
@@ -76,11 +150,16 @@ def test_gateway_networking_constants_are_exact():
     assert sn.LLM_GATEWAY_PORT == 4318
     assert sn.LLM_GATEWAY_IP == sn.GATEWAY
     assert sn.gateway_firewall_rule() == (
-        "-s", sn.SUBNET,
-        "-d", "172.28.0.1",
-        "-p", "tcp",
-        "--dport", "4318",
-        "-j", "ACCEPT",
+        "-s",
+        sn.SUBNET,
+        "-d",
+        "172.28.0.1",
+        "-p",
+        "tcp",
+        "--dport",
+        "4318",
+        "-j",
+        "ACCEPT",
     )
 
 
@@ -102,7 +181,8 @@ def test_configure_firewall_gateway_rule_is_narrow_and_ordered(monkeypatch):
     assert gateway_index < flat.index(global_drop)
 
     metadata_index = next(
-        index for index, rule in enumerate(flat)
+        index
+        for index, rule in enumerate(flat)
         if sn.METADATA in rule and "DROP" in rule
     )
     assert metadata_index < gateway_index
@@ -128,7 +208,8 @@ def test_configure_firewall_is_idempotent(monkeypatch):
 
     assert not [args for args, _ in calls if args[0] == "-I"]
     accepts = [
-        args for args, _ in calls
+        args
+        for args, _ in calls
         if args[:2] == ("-A", sn.CHAIN) and args[-2:] == ("-j", "ACCEPT")
     ]
     # The chain is flushed and rebuilt on each call; idempotency means the
@@ -195,8 +276,14 @@ def test_cleanup_removes_only_guard_rules(monkeypatch):
             seen_checks.add(key)
             return subprocess.CompletedProcess(args, 0)
         if args[0] == "-S":
-            remaining = [r for r in rules if sn.CHAIN not in r] if chain_deleted else rules
-            return subprocess.CompletedProcess(args, 0, stdout="\n".join(remaining))
+            remaining = (
+                [rule for rule in rules if sn.CHAIN not in rule]
+                if chain_deleted
+                else rules
+            )
+            return subprocess.CompletedProcess(
+                args, 0, stdout="\n".join(remaining)
+            )
         if args[0] == "-X":
             chain_deleted = True
         return subprocess.CompletedProcess(args, 0)
@@ -211,14 +298,23 @@ def test_cleanup_removes_only_guard_rules(monkeypatch):
 
     sn.cleanup()
 
-    assert any(args[0] == "-D" and "DOCKER-USER" in args for args in iptables_calls)
-    assert any(args[0] == "-D" and "INPUT" in args for args in iptables_calls)
+    assert any(
+        args[0] == "-D" and "DOCKER-USER" in args
+        for args in iptables_calls
+    )
+    assert any(
+        args[0] == "-D" and "INPUT" in args
+        for args in iptables_calls
+    )
     assert any(args[0] == "-X" for args in iptables_calls)
     assert any(
         args == ("-D", sn.CHAIN, *sn.gateway_firewall_rule())
         for args in iptables_calls
     )
-    assert any("network" in args[0] and "rm" in args[0] for args in docker_calls)
+    assert any(
+        "network" in args[0] and "rm" in args[0]
+        for args in docker_calls
+    )
 
 
 def test_generator_maps_and_restores_sandbox_proxy_env(monkeypatch):
@@ -243,10 +339,11 @@ def test_generator_maps_and_restores_sandbox_proxy_env(monkeypatch):
 
 def test_generator_requires_explicit_sandbox_network():
     source = (
-        Path(__file__).resolve().parents[1] / ".github/scripts/generate_tests.py"
+        Path(__file__).resolve().parents[1]
+        / ".github/scripts/generate_tests.py"
     ).read_text(encoding="utf-8")
     assert "OH_SANDBOX_NETWORK is required" in source
-    assert 'network=sandbox_network' in source
+    assert "network=sandbox_network" in source
     assert 'network="bridge"' not in source
 
 
@@ -280,8 +377,13 @@ def test_public_ip_check_rejects_internal_and_metadata_addresses():
 
 
 def test_is_public_ip_rejects_cgnat_and_non_global_ranges():
-    for address in ("100.64.0.1", "192.0.0.1", "198.18.0.1", "169.254.169.254"):
-        assert not proxy.is_public_ip(address), address
+    for address in (
+        "100.64.0.1",
+        "192.0.0.1",
+        "198.18.0.1",
+        "169.254.169.254",
+    ):
+        assert not proxy.is_public_ip(address)
     assert proxy.is_public_ip("151.101.0.223")
 
 
@@ -338,14 +440,18 @@ def _cleanup_step_script():
         Path(__file__).resolve().parents[1]
         / ".github/workflows/openhands-test-generation.yml"
     ).read_text(encoding="utf-8")
-    step = workflow.split("      - name: Cleanup isolated sandbox network\n", 1)[1]
+    step = workflow.split(
+        "      - name: Cleanup isolated sandbox network\n", 1
+    )[1]
     lines = step.splitlines()
     run_index = lines.index("        run: |")
     script_lines = []
     for line in lines[run_index + 1:]:
         if line.strip() and not line.startswith("          "):
             break
-        script_lines.append(line[10:] if line.startswith("          ") else "")
+        script_lines.append(
+            line[10:] if line.startswith("          ") else ""
+        )
     return "\n".join(script_lines)
 
 
@@ -356,7 +462,12 @@ def test_workflow_cleanup_continues_after_firewall_failure(tmp_path):
     log = tmp_path / "commands.log"
 
     # The firewall cleanup fails, but every later cleanup step must still run.
-    for name, exit_code in (("python", 1), ("kill", 0), ("rm", 0), ("docker", 0)):
+    for name, exit_code in (
+        ("python", 1),
+        ("kill", 0),
+        ("rm", 0),
+        ("docker", 0),
+    ):
         stub = bin_dir / name
         stub.write_text(
             "#!/bin/sh\n"
@@ -366,8 +477,11 @@ def test_workflow_cleanup_continues_after_firewall_failure(tmp_path):
         )
         stub.chmod(0o755)
 
-    (tmp_path / "package-proxy.pid").write_text("12345\n", encoding="utf-8")
-    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    (tmp_path / "package-proxy.pid").write_text("12345\n")
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+    }
     result = subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", "enable -n kill\n" + script],
         cwd=tmp_path,
@@ -377,7 +491,10 @@ def test_workflow_cleanup_continues_after_firewall_failure(tmp_path):
     )
 
     commands = log.read_text(encoding="utf-8")
-    assert "python trusted/.github/scripts/sandbox_network.py --cleanup" in commands
+    assert (
+        "python trusted/.github/scripts/sandbox_network.py --cleanup"
+        in commands
+    )
     assert "kill 12345" in commands
     assert "rm -f package-proxy.pid" in commands
     assert "docker rm -f oh-control-probe oh-target-probe" in commands
@@ -396,7 +513,9 @@ def test_resolve_container_id_fails_closed_when_missing():
 
 
 def _start_proxy():
-    server = proxy.ThreadingProxy(("127.0.0.1", 0), proxy.AllowlistProxyHandler)
+    server = proxy.ThreadingProxy(
+        ("127.0.0.1", 0), proxy.AllowlistProxyHandler
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, server.server_address[1]
@@ -423,7 +542,8 @@ def test_proxy_connect_rejects_disallowed_host():
     try:
         response = _proxy_request(
             port,
-            b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
+            b"CONNECT evil.example:443 HTTP/1.1\r\n"
+            b"Host: evil.example:443\r\n\r\n",
         )
         assert b"403" in response.splitlines()[0]
     finally:
@@ -437,7 +557,8 @@ def test_proxy_connect_rejects_private_resolved_ip(monkeypatch):
     try:
         response = _proxy_request(
             port,
-            b"CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n",
+            b"CONNECT pypi.org:443 HTTP/1.1\r\n"
+            b"Host: pypi.org:443\r\n\r\n",
         )
         assert b"403" in response.splitlines()[0]
     finally:
@@ -454,7 +575,9 @@ def test_proxy_get_forwards_allowed_absolute_request(monkeypatch):
     def serve_upstream():
         connection, _ = upstream.accept()
         connection.recv(65536)
-        connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        connection.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        )
         connection.close()
         upstream.close()
 
@@ -462,14 +585,17 @@ def test_proxy_get_forwards_allowed_absolute_request(monkeypatch):
     monkeypatch.setattr(
         proxy.AllowlistProxyHandler,
         "_connect",
-        lambda self, host, port: socket.create_connection(upstream_address, timeout=3),
+        lambda self, host, port: socket.create_connection(
+            upstream_address, timeout=3
+        ),
     )
 
     server, port = _start_proxy()
     try:
         response = _proxy_request(
             port,
-            b"GET http://pypi.org/simple/ HTTP/1.1\r\nHost: pypi.org\r\n\r\n",
+            b"GET http://pypi.org/simple/ HTTP/1.1\r\n"
+            b"Host: pypi.org\r\n\r\n",
         )
         assert b"200 OK" in response
         assert response.endswith(b"ok")
@@ -507,7 +633,10 @@ def test_proxy_forwards_exactly_one_validated_host_header(monkeypatch):
 
     request = sent[0].decode()
     header_lines = [line for line in request.split("\r\n")[1:] if line]
-    host_headers = [line for line in header_lines if line.lower().startswith("host:")]
+    host_headers = [
+        line for line in header_lines
+        if line.lower().startswith("host:")
+    ]
     assert host_headers == ["Host: pypi.org"]
     assert "attacker.example" not in request
     assert "X-Trace: kept" in header_lines
@@ -536,5 +665,9 @@ def test_resolve_public_rejects_any_private_answer(monkeypatch):
     assert proxy.resolve_public("pypi.org") == "151.101.0.223"
 
     private = (2, 1, 6, "", ("10.0.0.5", 0))
-    monkeypatch.setattr(proxy.socket, "getaddrinfo", lambda *a, **k: [public, private])
+    monkeypatch.setattr(
+        proxy.socket,
+        "getaddrinfo",
+        lambda *a, **k: [public, private],
+    )
     assert proxy.resolve_public("pypi.org") is None
