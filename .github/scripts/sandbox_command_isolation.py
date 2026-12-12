@@ -141,54 +141,79 @@ else
   echo "[hardening-debug] No sudo group found, continuing"
 fi
 
-# Verify no sudoers configuration grants the runner sudo access.
-if [ -f /etc/sudoers.d/openhands ]; then
-  echo "[hardening-debug] ERROR: /etc/sudoers.d/openhands exists"
-  exit 1
-fi
+# Revoke the runner's sudo grants before verifying them. The stock image
+# ships 'openhands ALL=(ALL) NOPASSWD:ALL' in /etc/sudoers, so a check with
+# no preceding revoke can only ever fail. Revoking hardens the container --
+# it never grants anything -- and the verification below then fails closed
+# if any grant survives this step.
 if [ -f /etc/sudoers ]; then
-  if grep -q "^openhands" /etc/sudoers 2>/dev/null; then
-    echo "[hardening-debug] ERROR: openhands user has sudoers entry in /etc/sudoers"
-    exit 1
+  if command -v visudo >/dev/null 2>&1; then
+    # Strip runner grants into a scratch copy, validate it, then write it
+    # back in place so the file keeps its owner and mode.
+    sed '/^[[:space:]]*openhands[[:space:]]/d' /etc/sudoers > /tmp/sudoers.stripped
+    if ! visudo -cf /tmp/sudoers.stripped >/dev/null 2>&1; then
+      echo "[hardening-debug] ERROR: stripped /etc/sudoers failed visudo validation"
+      rm -f /tmp/sudoers.stripped
+      exit 1
+    fi
+    cat /tmp/sudoers.stripped > /etc/sudoers
+    rm -f /tmp/sudoers.stripped
+  else
+    sed -i '/^[[:space:]]*openhands[[:space:]]/d' /etc/sudoers
   fi
+  echo "[hardening-debug] Revoked runner grants in /etc/sudoers"
 fi
-echo "[hardening-debug] Sudoers configuration is clean"
+
 # Safely find and remove any sudoers files containing 'openhands'.
 # Temporarily disable set -e to capture grep exit code without script exit.
 # grep exit code 0 (matches): remove files; exit code 1 (no matches): OK continue;
 # exit code >1 (error): genuine failure, script exits.
-set +e
-sudoers_matched_files=$(grep -r 'openhands' /etc/sudoers.d 2>/dev/null || true)
-set -e
-# grep exit code 0 (matches found): remove files
-# grep exit code 1 (no matches): OK, continue (no sudoers files with openhands)
-# grep exit code >1 (error): genuine failure, script exits
-if [ "$?" -gt 1 ]; then
-  echo "[hardening-debug] ERROR: Genuine grep error (exit code $?)"
-  exit 1
+if [ -d /etc/sudoers.d ]; then
+  set +e
+  sudoers_matched_files=$(grep -rl 'openhands' /etc/sudoers.d 2>/dev/null)
+  sudoers_grep_exit=$?
+  set -e
+  if [ "$sudoers_grep_exit" -gt 1 ]; then
+    echo "[hardening-debug] ERROR: Genuine grep error (exit code $sudoers_grep_exit)"
+    exit 1
+  fi
+
+  if [ -n "$sudoers_matched_files" ]; then
+    echo "[hardening-debug] Found sudoers files with openhands: $sudoers_matched_files"
+    if ! echo "$sudoers_matched_files" | xargs -r rm -f; then
+      echo "[hardening-debug] WARNING: Failed to remove matched sudoers files"
+    fi
+  else
+    echo "[hardening-debug] No sudoers files containing openhands found"
+  fi
 fi
 
-# grep exit code 0: matches found; grep exit code 1: no matches (OK, continue)
-if [ -n "$sudoers_matched_files" ]; then
-  echo "[hardening-debug] Found sudoers files with openhands: $sudoers_matched_files"
-  # Remove matched files
-  echo "$sudoers_matched_files" | xargs -r rm -f 2>/dev/null || true
-  rm_exit=$?
-  if [ "$rm_exit" -ne 0 ]; then
-    echo "[hardening-debug] WARNING: Failed to remove matched sudoers files (exit code $rm_exit)"
+# Verify no sudoers configuration grants the runner sudo access.
+if [ -f /etc/sudoers ]; then
+  if grep -q "^[[:space:]]*openhands[[:space:]]" /etc/sudoers 2>/dev/null; then
+    echo "[hardening-debug] ERROR: openhands user has sudoers entry in /etc/sudoers"
+    exit 1
   fi
-else
-  echo "[hardening-debug] No sudoers files containing openhands found"
 fi
+if [ -d /etc/sudoers.d ]; then
+  set +e
+  remaining_sudoers=$(grep -rl 'openhands' /etc/sudoers.d 2>/dev/null)
+  set -e
+  if [ -n "$remaining_sudoers" ]; then
+    echo "[hardening-debug] ERROR: sudoers files still grant the runner: $remaining_sudoers"
+    exit 1
+  fi
+fi
+echo "[hardening-debug] Sudoers configuration is clean"
 
 
 # Verify runner cannot obtain root privileges through sudo.
 echo "[hardening-debug] Testing sudo access for runner..."
-if sudo -u openhands true 2>/dev/null; then
-  echo "[hardening-debug] WARNING: sudo -u openhands succeeded (expected in some configs)"
-else
-  echo "[hardening-debug] sudo -u openhands denied (expected)"
+if su -s /bin/bash openhands -c "sudo -n true" 2>/dev/null; then
+  echo "[hardening-debug] ERROR: Runner can invoke sudo without a password"
+  exit 1
 fi
+echo "[hardening-debug] Runner cannot invoke sudo (expected)"
 
 # Verify /workspace is writable by the runner.
 echo "[hardening-debug] Checking /workspace write permission..."
@@ -201,9 +226,13 @@ else
 fi
 
 # Verify trusted conversation and secrets directories are inaccessible to the runner.
+# The `if` must test the permission probe's own exit status. The previous form
+# ended in `echo EXISTS || echo NOT_FOUND`, and echo always succeeds, so the
+# branch fired unconditionally -- the check failed even when the directory was
+# correctly locked down, and never actually tested access.
 echo "[hardening-debug] Checking trusted directory access..."
 if [ -d /var/lib/openhands/conversations ]; then
-  if su -s /bin/bash openhands -c "test -d /var/lib/openhands/conversations && echo EXISTS || echo NOT_FOUND" 2>/dev/null; then
+  if su -s /bin/bash openhands -c "test -r /var/lib/openhands/conversations || test -w /var/lib/openhands/conversations || test -x /var/lib/openhands/conversations" 2>/dev/null; then
     echo "[hardening-debug] ERROR: Runner can access /var/lib/openhands/conversations"
     exit 1
   fi
@@ -211,7 +240,7 @@ if [ -d /var/lib/openhands/conversations ]; then
 fi
 
 if [ -d /var/lib/openhands/secrets ]; then
-  if su -s /bin/bash openhands -c "test -d /var/lib/openhands/secrets && echo EXISTS || echo NOT_FOUND" 2>/dev/null; then
+  if su -s /bin/bash openhands -c "test -r /var/lib/openhands/secrets || test -w /var/lib/openhands/secrets || test -x /var/lib/openhands/secrets" 2>/dev/null; then
     echo "[hardening-debug] ERROR: Runner can access /var/lib/openhands/secrets"
     exit 1
   fi
