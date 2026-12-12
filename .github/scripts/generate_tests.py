@@ -24,8 +24,11 @@ from sandbox_command_isolation import (
     TRUSTED_CONVERSATIONS_PATH,
     ensure_workspace_writable,
     harden_container,
+    prepare_trusted_conversations_dir,
     resolve_container_id,
+    restore_host_ownership,
     verify_isolation,
+    verify_trusted_conversations_access,
 )
 
 from pr_test_harness import (
@@ -65,36 +68,86 @@ from openhands.workspace import DockerWorkspace
 import openhands.workspace.docker.workspace as _docker_workspace_mod
 
 
+def _inject_root_user(cmd):
+    """Rewrite a ``docker run`` command so the container starts as root.
+
+    Returns ``cmd`` unchanged when it is not a ``docker run`` invocation or
+    already carries an explicit ``--user``.
+    """
+    if (
+        isinstance(cmd, list)
+        and len(cmd) >= 2
+        and cmd[0] == "docker"
+        and cmd[1] == "run"
+        and "--user" not in cmd
+    ):
+        # Insert --user root before the image argument. The image is the
+        # last positional before trailing server args; simpler to insert
+        # right after "run" flags start - we add after "-d".
+        try:
+            idx = cmd.index("-d")
+            cmd = [*cmd[: idx + 1], "--user", "root", *cmd[idx + 1 :]]
+        except ValueError:
+            cmd = [cmd[0], cmd[1], "--user", "root", *cmd[2:]]
+    return cmd
+
+
 def _patch_docker_workspace_run_as_root() -> None:
     """Run the agent-server container as root for OS-level isolation.
 
     The TerminalTool runs untrusted commands as RUNNER_USER via `su`; the
     trusted agent server process remains root and owns sensitive config.
+
+    ``openhands-workspace`` does not always start the container through the
+    module-level ``execute_command``: from 1.67 on it uses the private
+    ``_run_docker`` helper instead, so wrapping only ``execute_command``
+    silently stopped applying and the container came up as the image user
+    (``openhands``, uid 10001). Both entry points are wrapped, and
+    ``verify_trusted_conversations_access`` re-checks the running container.
     """
-    if getattr(_docker_workspace_mod, "_oh_runs_as_root", False):
-        return
-    original = _docker_workspace_mod.execute_command
+    module = _docker_workspace_mod
 
-    def _wrapped(cmd, *args, **kwargs):
-        if (
-            isinstance(cmd, list)
-            and len(cmd) >= 2
-            and cmd[0] == "docker"
-            and cmd[1] == "run"
-            and "--user" not in cmd
-        ):
-            # Insert --user root before the image argument. The image is the
-            # last positional before trailing server args; simpler to insert
-            # right after "run" flags start - we add after "-d".
-            try:
-                idx = cmd.index("-d")
-                cmd = [*cmd[: idx + 1], "--user", "root", *cmd[idx + 1 :]]
-            except ValueError:
-                cmd = [cmd[0], cmd[1], "--user", "root", *cmd[2:]]
-        return original(cmd, *args, **kwargs)
+    if not getattr(module, "_oh_runs_as_root", False):
+        original = module.execute_command
 
-    _docker_workspace_mod.execute_command = _wrapped
-    _docker_workspace_mod._oh_runs_as_root = True
+        def _wrapped(cmd, *args, **kwargs):
+            return original(_inject_root_user(cmd), *args, **kwargs)
+
+        module.execute_command = _wrapped
+
+        run_docker = getattr(module, "_run_docker", None)
+        if callable(run_docker):
+
+            def _wrapped_run(cmd, env, *args, **kwargs):
+                return run_docker(_inject_root_user(cmd), env, *args, **kwargs)
+
+            module._run_docker = _wrapped_run
+
+        module._oh_runs_as_root = True
+
+
+class _ScratchDirectory(tempfile.TemporaryDirectory):
+    """Scratch directory that stays removable by the unprivileged job user.
+
+    ``harden_container`` re-owns the bind-mounted conversations directory to
+    root inside the container, and a bind mount shares the inode with the
+    host, so the job user would lose the right to delete its own scratch
+    tree and the run would end in a ``PermissionError`` that hides its real
+    result. Ownership is restored just before cleanup; failures there are
+    reported but never allowed to mask the outcome of the run itself.
+    """
+
+    def __init__(self, *, image: str, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._image = image
+
+    def cleanup(self) -> None:
+        try:
+            restore_host_ownership(Path(self.name), image=self._image)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not mask results
+            print(f"[warn] Could not restore ownership of {self.name}: {exc}")
+            self._ignore_cleanup_errors = True
+        super().cleanup()
 
 # The untrusted sandbox needs only the agent-server session keys, the package
 # proxy settings and the trusted gateway CA path. No real LLM, GitHub, or
@@ -626,7 +679,7 @@ def _main():
         "ghcr.io/openhands/agent-server:latest-python",
     )
 
-    with tempfile.TemporaryDirectory() as temp_dir:
+    with _ScratchDirectory(image=server_image) as temp_dir:
         archive_path = Path(temp_dir) / "pr-repository.tar.gz"
 
         create_source_archive(
@@ -648,8 +701,20 @@ def _main():
         # at construction time. Expose proxy variables only for that moment so
         # the host-side LLM client never uses the package proxy.
         conv_host_dir = Path(temp_dir) / "trusted-conversations"
-        conv_host_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(conv_host_dir, 0o700)
+        # Ownership must match the container runtime user (verified from the
+        # image), otherwise the agent-server cannot list the mounted store and
+        # dies with PermissionError on /var/lib/openhands/conversations.
+        conv_owner = prepare_trusted_conversations_dir(
+            conv_host_dir, image=server_image
+        )
+        conv_stat = conv_host_dir.stat()
+        print(
+            f"Trusted conversations dir ready: {conv_host_dir} "
+            f"owner={conv_owner[0]}:{conv_owner[1]} "
+            f"mode={oct(conv_stat.st_mode & 0o777)} "
+            "(owner chosen from the image's verified runtime user; "
+            "never the untrusted runner)"
+        )
 
         original_conv_path = os.environ.get("OH_CONVERSATIONS_PATH")
         os.environ["OH_CONVERSATIONS_PATH"] = TRUSTED_CONVERSATIONS_PATH
@@ -682,6 +747,15 @@ def _main():
         with workspace_manager as workspace:
 
             container_id = resolve_container_id(workspace)
+
+            # The agent-server only reaches this point if it could list the
+            # mounted conversations store. Re-check that access from the
+            # container's own runtime user and fail closed when that user is
+            # the untrusted runner (trusted state must never share a uid with
+            # untrusted PR commands).
+            access = verify_trusted_conversations_access(container_id)
+            print(f"Trusted conversations mount verified: {access}")
+
             hardening_info = harden_container(container_id)
             agent_uid = hardening_info.get("AGENT_UID")
             runner_uid = hardening_info.get("RUNNER_UID")

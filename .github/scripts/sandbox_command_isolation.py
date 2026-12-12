@@ -279,6 +279,254 @@ echo "RUNNER_GROUPS=$(id -Gn openhands)"
     return info
 
 
+# ---------------------------------------------------------------------------
+# Trusted conversations mount, host side
+# ---------------------------------------------------------------------------
+# Cache of image -> (uid, gid). The agent-server image is queried once per run.
+_IMAGE_RUNTIME_USER_CACHE: dict[str, tuple[int, int]] = {}
+
+
+def _run_host(cmd: list[str], *, timeout: int = 600) -> subprocess.CompletedProcess:
+    """Run a host-side docker command used for sandbox setup/verification."""
+    return subprocess.run(
+        cmd, capture_output=True, text=True, timeout=timeout, check=False
+    )
+
+
+def resolve_image_runtime_user(image: str) -> tuple[int, int]:
+    """Return the ``(uid, gid)`` a container of ``image`` runs as by default.
+
+    The answer is read from the image instead of assumed: Docker applies the
+    image's configured ``USER`` whenever no ``--user`` flag is passed, so
+    running ``id -u`` / ``id -g`` in a throwaway container of that image is
+    authoritative. The stock agent-server image resolves to ``openhands``
+    (10001:10001) -- neither root nor uid 1000 -- which is exactly why a
+    conversations directory owned by the CI job user (uid 1001) with mode
+    0700 is unreadable from inside the container.
+    """
+    cached = _IMAGE_RUNTIME_USER_CACHE.get(image)
+    if cached is not None:
+        return cached
+
+    probe = _run_host(
+        ["docker", "run", "--rm", "--entrypoint", "sh", image, "-c", "id -u; id -g"]
+    )
+    if probe.returncode != 0:
+        raise RuntimeError(
+            f"Could not determine the runtime user of image {image}: "
+            f"{(probe.stderr or probe.stdout or '').strip()[-500:]}"
+        )
+    lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+    if len(lines) < 2 or not all(line.isdigit() for line in lines[:2]):
+        raise RuntimeError(
+            f"Unexpected 'id' output for image {image}: {probe.stdout.strip()!r}"
+        )
+    resolved = (int(lines[0]), int(lines[1]))
+    _IMAGE_RUNTIME_USER_CACHE[image] = resolved
+    return resolved
+
+
+def set_path_owner(
+    path: Path, uid: int, gid: int, *, image: str, recursive: bool = False
+) -> None:
+    """Set ``path`` ownership from an unprivileged host process.
+
+    The workflow job runs as an unprivileged user, so ``os.chown`` cannot
+    hand a directory to the container's runtime user. The change is therefore
+    performed by a throwaway container started as root against the very same
+    bind mount: no host privileges are required and no permission is widened
+    beyond the requested owner.
+    """
+    if os.geteuid() == 0:
+        if recursive:
+            for dirpath, dirnames, filenames in os.walk(path):
+                for name in (*dirnames, *filenames):
+                    try:
+                        os.chown(
+                            os.path.join(dirpath, name),
+                            uid,
+                            gid,
+                            follow_symlinks=False,
+                        )
+                    except OSError:
+                        pass
+        os.chown(path, uid, gid, follow_symlinks=False)
+        return
+
+    flag = "-R " if recursive else ""
+    result = _run_host(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--user",
+            "root",
+            "--entrypoint",
+            "sh",
+            "-v",
+            f"{path}:/mnt",
+            image,
+            "-c",
+            f"chown {flag}{uid}:{gid} /mnt",
+        ]
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Could not set owner {uid}:{gid} on {path}: "
+            f"{(result.stderr or result.stdout or '').strip()[-500:]}"
+        )
+
+
+def prepare_trusted_conversations_dir(
+    host_dir: Path, *, image: str, mode: int = 0o700
+) -> tuple[int, int]:
+    """Create the conversations directory that gets mounted into the sandbox.
+
+    The agent-server lists this directory on start-up, so it must be usable by
+    the container's runtime user; and it holds trusted session state, so it
+    must be unusable by the untrusted runner. Getting this wrong in either
+    direction breaks the run::
+
+        # too restrictive for the container user
+        PermissionError: [Errno 13] Permission denied:
+            '/var/lib/openhands/conversations'
+        # too permissive for the runner (rejected by harden_container)
+        [hardening-debug] ERROR: Runner can access /var/lib/openhands/conversations
+
+    The container's runtime user is read from the image with
+    :func:`resolve_image_runtime_user` rather than assumed, and the owner is
+    then chosen from it:
+
+    * image runs as root -> own it ``root:root``, the uid
+      :func:`harden_container` settles on for the agent process;
+    * image runs as some other unprivileged, *non-runner* user -> hand it to
+      that user so the agent-server can start even without ``--user root``;
+    * image runs as the runner itself (the stock image's ``openhands``,
+      uid 10001 -- the same uid untrusted PR commands run as) -> that uid can
+      never own the trusted store, so it is owned by root instead. The
+      container must then start as root, which ``--user root`` injection and
+      :func:`verify_trusted_conversations_access` enforce.
+
+    The mode stays ``0700`` throughout: it is never widened to ``0777``, so
+    access is granted by ownership alone.
+    """
+    host_dir.mkdir(parents=True, exist_ok=True)
+    current = host_dir.stat()
+    if current.st_uid == os.geteuid():
+        os.chmod(host_dir, mode)
+
+    image_uid, image_gid = resolve_image_runtime_user(image)
+    if image_uid not in (0, RUNNER_UID):
+        owner = (image_uid, image_gid)
+    else:
+        # Root, or the image user is the untrusted runner: root owns it.
+        owner = (0, 0)
+
+    if (current.st_uid, current.st_gid) != owner:
+        set_path_owner(host_dir, owner[0], owner[1], image=image)
+    return owner
+
+
+def needs_ownership_restore(root: Path) -> bool:
+    """True when anything below ``root`` is no longer owned by this process."""
+    try:
+        st = root.lstat()
+    except OSError:
+        return False
+    if (st.st_uid, st.st_gid) != (os.geteuid(), os.getegid()):
+        return True
+
+    unreadable: list[OSError] = []
+
+    def _onerror(err: OSError) -> None:
+        unreadable.append(err)
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_onerror):
+        for name in (*dirnames, *filenames):
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                return True
+            if (st.st_uid, st.st_gid) != (os.geteuid(), os.getegid()):
+                return True
+    return bool(unreadable)
+
+
+def restore_host_ownership(root: Path, *, image: str) -> None:
+    """Give a scratch tree back to the invoking user so it can be deleted.
+
+    ``harden_container`` re-owns the bind-mounted conversations directory to
+    root inside the container; a bind mount shares the inode with the host,
+    so the host-side job user silently loses the right to delete its own
+    scratch directory. Restoring ownership happens only after the sandbox has
+    been torn down and is a no-op when nothing changed.
+    """
+    if not needs_ownership_restore(root):
+        return
+    set_path_owner(
+        root, os.geteuid(), os.getegid(), image=image, recursive=True
+    )
+
+
+def verify_trusted_conversations_access(container_id: str) -> dict:
+    """Verify the running sandbox can use its conversations mount.
+
+    The agent-server lists this directory on every start-up, so the check is
+    repeated here from the container's own runtime user (``docker exec``
+    without ``--user`` uses the container's configured user) and fails closed
+    when the mount is unusable, or when the container would run as the
+    untrusted runner: sharing the runner's uid would let untrusted PR
+    commands read the agent's session state.
+    """
+    user_result = _run_host(
+        ["docker", "inspect", "--format", "{{.Config.User}}", container_id]
+    )
+    configured_user = (
+        user_result.stdout.strip() if user_result.returncode == 0 else ""
+    )
+
+    uid_result = _run_host(["docker", "exec", container_id, "id", "-u"])
+    if uid_result.returncode != 0:
+        raise RuntimeError(
+            "Could not determine the sandbox runtime user: "
+            f"{(uid_result.stderr or uid_result.stdout or '').strip()[-500:]}"
+        )
+    try:
+        runtime_uid = int(uid_result.stdout.strip())
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Unexpected sandbox runtime uid: {uid_result.stdout.strip()!r}"
+        ) from exc
+
+    if runtime_uid == RUNNER_UID:
+        raise RuntimeError(
+            "The agent-server container is running as the untrusted runner "
+            f"user (uid {RUNNER_UID}); trusted agent state and untrusted PR "
+            "commands must not share a uid."
+        )
+
+    probe = (
+        "import os, tempfile; "
+        f"path = {TRUSTED_CONVERSATIONS_PATH!r}; "
+        "names = os.listdir(path); "
+        "fd, tmp = tempfile.mkstemp(dir=path); os.close(fd); os.unlink(tmp); "
+        "print('uid=%d entries=%d' % (os.getuid(), len(names)))"
+    )
+    result = _run_host(["docker", "exec", container_id, "python3", "-c", probe])
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Sandbox runtime user (uid {runtime_uid}) cannot access "
+            f"{TRUSTED_CONVERSATIONS_PATH}: "
+            f"{(result.stderr or result.stdout or '').strip()[-500:]}"
+        )
+    return {
+        "path": TRUSTED_CONVERSATIONS_PATH,
+        "uid": runtime_uid,
+        "user": configured_user or "root",
+        "probe": result.stdout.strip(),
+    }
+
+
 def isolation_probe_script() -> str:
     """Shell script run as root to verify the runner cannot access trusted state.
 
