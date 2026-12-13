@@ -110,6 +110,31 @@ jobs:
 
           python -m pip show openhands-sdk openhands-tools openhands-workspace openhands-agent-server
 
+      - name: Inspect OpenHands DockerWorkspace implementation
+        run: |
+          python - <<'PYTHON'
+          import inspect
+          import openhands.workspace.docker.workspace as w
+
+          print("WORKSPACE MODULE:", w.__file__)
+          print("\nDOCKER WORKSPACE METHODS:")
+
+          for name in dir(w.DockerWorkspace):
+              if "start" in name.lower() or "health" in name.lower():
+                  obj = getattr(w.DockerWorkspace, name)
+                  if callable(obj):
+                      print(f"\n--- {name} ---")
+                      try:
+                          print(inspect.getsource(obj))
+                      except Exception as exc:
+                          print("Could not inspect:", repr(exc))
+
+          print("\nMODULE DOCKER FUNCTIONS:")
+          for name in ("execute_command", "_run_docker"):
+              obj = getattr(w, name, None)
+              print(name, inspect.signature(obj) if callable(obj) else "NOT FOUND")
+          PYTHON
+
       - name: Inspect OpenHands conversation API
         run: |
           python - <<'PYCODE'
