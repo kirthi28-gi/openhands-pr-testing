@@ -116,6 +116,13 @@ jobs:
           import inspect
           from importlib.metadata import version
           from openhands.sdk import Conversation
+          print("\\nConversation class:", Conversation)
+          print("\\nConversation methods:")
+          for name in dir(Conversation):
+              if not name.startswith("_"):
+                  obj = getattr(Conversation, name)
+                  if callable(obj):
+                      print(name)
 
           packages = [
               "openhands-sdk",
