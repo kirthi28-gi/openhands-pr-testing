@@ -360,7 +360,7 @@ def make_handler(config: GatewayConfig) -> type[BaseHTTPRequestHandler]:
 
             unknown = set(body) - ALLOWED_REQUEST_FIELDS
             if unknown:
-                self._error(400, ERR_FIELDS)
+                self._error(400, ERR_FIELDS + ": " + ascii(sorted(unknown))[:200])
                 return
             if body.get("model") != config.model:
                 self._error(400, ERR_MODEL)
