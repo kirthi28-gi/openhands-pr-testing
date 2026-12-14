@@ -447,8 +447,8 @@ def make_handler(config: GatewayConfig) -> type[BaseHTTPRequestHandler]:
                     for value in (prompt, completion, total)
                 ):
                     raise RuntimeError("usage invalid")
-            except Exception:
-                self._error(502, ERR_UPSTREAM)
+            except Exception as exc:
+                self._error(502, ERR_UPSTREAM + ": " + type(exc).__name__ + " " + str(getattr(exc, "code", getattr(exc, "reason", "")))[:100])
                 return
 
             with state.lock:
