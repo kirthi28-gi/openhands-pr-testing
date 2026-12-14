@@ -119,7 +119,10 @@ if [ -f /etc/sudoers.d/openhands ]; then
 fi
 # Remove any sudoers entries granting openhands access.
 if [ -d /etc/sudoers.d ]; then
-  find /etc/sudoers.d -type f -exec grep -l 'openhands' {} + 2>/dev/null | xargs -r rm -f
+   find /etc/sudoers.d -type f -exec sh -c '
+    for f; do
+      if grep -q openhands "$f"; then rm -f -- "$f"; fi
+    done' sh {} +
 fi
 if [ -f /etc/sudoers ]; then
   sed -i '/^[[:space:]]*openhands\b/d' /etc/sudoers || true
@@ -238,8 +241,10 @@ AGENT_PID="$(pgrep -f openhands-agent-server | head -n1 || true)"
 if [ -n "$AGENT_PID" ]; then
   su -s /bin/bash openhands -c "cat /proc/$AGENT_PID/environ" >/tmp/iso.out 2>&1 && fail "runner-read-agent-environ"
   pass "runner-read-agent-environ"
-  su -s /bin/bash openhands -c "cat /proc/$AGENT_PID/cmdline" >/tmp/iso.out 2>&1 && fail "runner-read-agent-cmdline"
-  pass "runner-read-agent-cmdline"
+  key="$(xargs -0 -n1 < /proc/1/environ | sed -n 's/^SESSION_API_KEY=//p')"
+  [ -n "$key" ] || fail "session-key-not-found"
+  grep -qaF -- "$key" "/proc/$AGENT_PID/cmdline" && fail "agent-cmdline-has-key"
+  pass "agent-cmdline-has-no-key"
 else
   echo "ISOLATION_SKIP:agent-process-not-found"
 fi
