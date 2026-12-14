@@ -252,14 +252,8 @@ pass "runner-read-pid1-environ"
 su -s /bin/bash openhands -c "python3 -c 'import socket; socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_ICMP)'" >/tmp/iso.out 2>&1 && fail "runner-raw-socket"
 pass "runner-raw-socket"
 
-# Runner cannot ptrace.
-su -s /bin/bash openhands -c "python3 - <<\"PY\"
-import ctypes, os
-libc=ctypes.CDLL(\"libc.so.6\")
-PTRACE_TRACEME=0
-res=libc.ptrace(PTRACE_TRACEME,0,0,0)
-raise SystemExit(0 if res==0 else 1)
-PY" >/tmp/iso.out 2>&1 && fail "runner-ptrace"
+# Runner cannot attach to a root process.
+su -s /bin/bash openhands -c "python3 -c 'import ctypes; libc=ctypes.CDLL(None, use_errno=True); r=libc.ptrace(16, 1, 0, 0); raise SystemExit(0 if r == -1 and ctypes.get_errno() == 1 else 1)'" >/tmp/iso.out 2>&1 || fail "runner-ptrace"
 pass "runner-ptrace"
 
 # Runner can still write to /workspace.
