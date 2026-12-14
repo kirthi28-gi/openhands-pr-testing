@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tarfile
 import traceback
+import contextlib
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -421,7 +422,7 @@ def _main():
         "ghcr.io/openhands/agent-server:latest-python",
     )
 
-    with tempfile.TemporaryDirectory() as temp_dir:
+    with contextlib.nullcontext(tempfile.mkdtemp()) as temp_dir:
         archive_path = Path(temp_dir) / "pr-repository.tar.gz"
 
         create_source_archive(
