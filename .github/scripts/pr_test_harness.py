@@ -1027,7 +1027,7 @@ def generated_tests_manifest_from_archive(archive_path: Path) -> dict:
                 raise ValueError(f"Unsupported generated-test archive entry: {member.name}")
             if member.issym() or member.islnk():
                 raise ValueError(f"Links are not allowed in generated tests: {member.name}")
-            if member.mode & 0o7000:
+            if member.mode & (0o5000 if member.isdir() else 0o7000):
                 raise ValueError(f"Special permissions are not allowed in generated tests: {member.name}")
             total_size += member.size
             if total_size > 100 * 1024 * 1024:
