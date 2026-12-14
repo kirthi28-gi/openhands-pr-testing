@@ -53,6 +53,7 @@ ALLOWED_REQUEST_FIELDS = frozenset({
     "reasoning_effort",
     "user",
     "stream",
+    "prompt_cache_key",
 })
 
 ERR_AUTH = "missing or invalid gateway token"
@@ -369,6 +370,7 @@ def make_handler(config: GatewayConfig) -> type[BaseHTTPRequestHandler]:
                 self._error(400, ERR_STREAM)
                 return
             body.pop("stream", None)
+            body.pop("prompt_cache_key", None)
             messages = body.get("messages")
             if not isinstance(messages, list) or not messages or not all(
                 isinstance(item, dict) for item in messages
